@@ -1,0 +1,52 @@
+name: Validate Codex Configuration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python and pre-commit
+        shell: bash
+        run: |
+          if ! command -v brew >/dev/null 2>&1; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)"
+          fi
+          HOMEBREW_NO_INSTALL_CLEANUP=1 brew install python@3.13 uv
+          python="$(brew --prefix python@3.13)/bin/python3.13"
+          uv --no-config tool install --python "$python" --no-python-downloads \
+            --exclude-newer '7 days' --no-build pre-commit
+          echo "VALIDATION_PYTHON=$python" >> "$GITHUB_ENV"
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      - name: Check Bash syntax and run isolated tests
+        shell: bash
+        run: |
+          bash -n codex/setup.sh
+          bash -n codex/uninstall.sh
+          "$VALIDATION_PYTHON" -I codex/test_links.py
+          "$VALIDATION_PYTHON" -I codex/test_retrospective.py
+
+      - name: Run repository checks
+        run: pre-commit run --all-files
+
+      - name: Scan the working tree for secrets
+        run: pre-commit run betterleaks-working-tree --hook-stage manual --all-files
