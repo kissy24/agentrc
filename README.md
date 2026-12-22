@@ -30,4 +30,3 @@ pre-commit run betterleaks-working-tree --hook-stage manual --all-files
 ```
 
 GitHub Actionsでは `ubuntu-latest` で検証します。macOSのCIは一時停止中です。
-
