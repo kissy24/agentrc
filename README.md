@@ -13,7 +13,7 @@ Codex CLIで使う共通作業ルールと、6つの専門担当の定義を管�
 配備先は `CODEX_HOME`（未設定または空の場合は `~/.codex`）です。
 解除は `./codex/uninstall.sh` です。詳細は [Codex設定の利用手順](codex/README.md)を参照してください。
 
-利用者がレトロスペクティブSkillを手動導入すると、委譲した依頼の実績を端末に記録し、`$retrospective` で週次振り返りを作れます。依頼の自動記録とモデル試行のトークン計測は、CodexのHookで個別に有効化できます。[委譲の実績記録と週次振り返り](codex/README.md#委譲の実績記録と週次振り返り)
+旧版のレトロスペクティブSkillを手動で導入した方は、[旧レトロスペクティブ機能の停止手順](codex/README.md#旧レトロスペクティブ機能の停止)を参照してください。
 
 ## 開発時の検証
 
@@ -23,7 +23,6 @@ Python 3.11以上を使用します。pre-commitは `uv tool install --exclude-n
 bash -n codex/setup.sh
 bash -n codex/uninstall.sh
 python3 -I codex/test_links.py
-python3 -I codex/test_retrospective.py
 git diff --check
 pre-commit run --all-files
 pre-commit run betterleaks-working-tree --hook-stage manual --all-files
