@@ -11,8 +11,8 @@ permissions:
 
 jobs:
   validate:
-    name: Validate on Ubuntu
-    runs-on: ubuntu-slim
+    name: Validate on ubuntu-latest
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -27,12 +27,6 @@ jobs:
           checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
           enable-cache: false
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27.5"
-          cache: false
-
       - name: Install pre-commit
         shell: bash
         run: |
@@ -46,13 +40,15 @@ jobs:
         run: |
           python_version="$(/usr/bin/python3 -I -c 'import platform; print(platform.python_version())')"
           pre_commit_version="$(pre-commit --version)"
-          printf 'python=%s\npre-commit=%s\n' "$python_version" "${pre_commit_version#pre-commit }" >> "$GITHUB_OUTPUT"
+          go_version="$(go env GOVERSION)"
+          printf 'python=%s\npre-commit=%s\ngo=%s\n' \
+            "$python_version" "${pre_commit_version#pre-commit }" "$go_version" >> "$GITHUB_OUTPUT"
 
       - name: Cache pre-commit hook environments
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.python }}-${{ steps.versions.outputs.pre-commit }}-${{ hashFiles('.pre-commit-config.yaml', '.github/workflows/validate.yml') }}
+          key: pre-commit-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.python }}-${{ steps.versions.outputs.pre-commit }}-${{ steps.versions.outputs.go }}-${{ hashFiles('.pre-commit-config.yaml', '.github/workflows/validate.yml') }}
 
       - name: Check Bash syntax and run isolated tests
         shell: bash
