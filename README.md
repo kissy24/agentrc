@@ -34,7 +34,7 @@ pre-commit run --all-files
 pre-commit run betterleaks-working-tree --hook-stage manual --all-files
 ```
 
-GitHub ActionsではmacOSとUbuntuで検証します。
+GitHub Actionsでは `ubuntu-slim` で検証します。macOSのCIは一時停止中です。
 
 ## 出典とライセンス
 
