@@ -49,13 +49,8 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.python }}-${{ steps.versions.outputs.pre-commit }}-${{ steps.versions.outputs.go }}-${{ hashFiles('.pre-commit-config.yaml', '.github/workflows/validate.yml') }}
 
-      - name: Check Bash syntax and run isolated tests
-        shell: bash
-        run: |
-          bash -n codex/setup.sh
-          bash -n codex/uninstall.sh
-          /usr/bin/python3 -I codex/test_links.py
-          /usr/bin/python3 -I tests/test_plugin.py
+      - name: Run plugin tests
+        run: /usr/bin/python3 -I tests/test_plugin.py
 
       - name: Run repository checks
         run: pre-commit run --all-files
