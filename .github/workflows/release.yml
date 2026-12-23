@@ -51,7 +51,10 @@ jobs:
             exit 1
           fi
 
-          main_sha="$(gh api "$api/git/ref/heads/main" | jq -er '.object.sha')"
+          if ! main_sha="$(gh api "$api/git/ref/heads/main" | jq -er '.object.sha')"; then
+            echo '::error::Could not read the tip of main.'
+            exit 1
+          fi
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
             echo '::error::The validated commit is no longer the tip of main. Start a new run from main.'
             exit 1
