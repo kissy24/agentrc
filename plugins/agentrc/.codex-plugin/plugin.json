@@ -1,0 +1,13 @@
+{
+  "name": "agentrc",
+  "version": "0.1.0",
+  "description": "Codexで独立したサブエージェントに調査を委譲するためのSkill。",
+  "author": {
+    "name": "kissy24"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agentrc",
+    "shortDescription": "サブエージェントへの調査委譲"
+  }
+}
