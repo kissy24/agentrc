@@ -1,0 +1,63 @@
+name: Prepare Release Draft
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/validate.yml
+
+  draft:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Verify the target and create a release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          manifest=plugins/agentrc/.codex-plugin/plugin.json
+          if ! version="$(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/$manifest?ref=$GITHUB_SHA" \
+            | jq -er '.version | select(type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))')"; then
+            echo '::error::Could not read an X.Y.Z version from the plugin manifest.'
+            exit 1
+          fi
+          tag="v$version"
+
+          if ! gh api "$api/git/matching-refs/tags/$tag" \
+            | jq -e --arg ref "refs/tags/$tag" \
+              'type == "array" and all(.[]; (.ref | type) == "string" and .ref != $ref)' >/dev/null; then
+            echo "::error::Could not verify that tag $tag is unused."
+            exit 1
+          fi
+
+          if ! gh api "$api/releases?per_page=100" --paginate --slurp \
+            | jq -e --arg tag "$tag" \
+              'type == "array" and length > 0 and all(.[];
+                type == "array" and all(.[]; (.tag_name | type) == "string" and .tag_name != $tag))' >/dev/null; then
+            echo "::error::Could not verify that no release or draft uses $tag."
+            exit 1
+          fi
+
+          if ! main_sha="$(gh api "$api/git/ref/heads/main" | jq -er '.object.sha')"; then
+            echo '::error::Could not read the tip of main.'
+            exit 1
+          fi
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo '::error::The validated commit is no longer the tip of main. Start a new run from main.'
+            exit 1
+          fi
+
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --generate-notes

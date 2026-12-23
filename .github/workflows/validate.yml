@@ -4,14 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   validate:
-    name: Validate on ubuntu-latest
-    runs-on: ubuntu-latest
+    name: Validate on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: /usr/bin/python3
+          - os: macos-latest
+            python: python3
 
     steps:
       - name: Checkout repository
@@ -19,7 +28,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Python on macOS
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
       - name: Set up uv
+        if: runner.os == 'Linux'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.15"
@@ -27,6 +43,7 @@ jobs:
           enable-cache: false
 
       - name: Install pre-commit
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           uv --no-config tool install --python /usr/bin/python3 --no-python-downloads \
@@ -34,6 +51,7 @@ jobs:
           uv tool dir --bin >> "$GITHUB_PATH"
 
       - name: Determine pre-commit cache inputs
+        if: runner.os == 'Linux'
         id: versions
         shell: bash
         run: |
@@ -44,31 +62,33 @@ jobs:
             "$python_version" "${pre_commit_version#pre-commit }" "$go_version" >> "$GITHUB_OUTPUT"
 
       - name: Cache pre-commit hook environments
+        if: runner.os == 'Linux'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.python }}-${{ steps.versions.outputs.pre-commit }}-${{ steps.versions.outputs.go }}-${{ hashFiles('.pre-commit-config.yaml', '.github/workflows/validate.yml') }}
 
       - name: Run plugin tests
+        env:
+          TEST_PYTHON: ${{ matrix.python }}
         shell: bash
         run: |
           codex_dir="$(mktemp -d "$RUNNER_TEMP/codex.XXXXXX")"
           trap 'rm -rf "$codex_dir"' EXIT
-          codex_binary=codex-x86_64-unknown-linux-musl
-          codex_archive="$codex_dir/$codex_binary.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 \
-            --output "$codex_archive" \
-            "https://github.com/openai/codex/releases/download/rust-v0.180.0/$codex_binary.tar.gz"
-          printf '%s  %s\n' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008' "$codex_archive" \
-            | sha256sum --check
-          tar -xzf "$codex_archive" -C "$codex_dir" "$codex_binary"
-          install -m 0755 "$codex_dir/$codex_binary" "$codex_dir/codex"
-          export PATH="$codex_dir:$PATH"
-          "$codex_dir/codex" --version
-          /usr/bin/python3 -I tests/test_plugin.py
+          cp .github/codex/package.json .github/codex/package-lock.json "$codex_dir/"
+          (
+            cd "$codex_dir" || exit 1
+            npm ci --ignore-scripts --no-audit --no-fund
+          )
+          codex_bin="$codex_dir/node_modules/.bin"
+          "$codex_bin/codex" --version
+          export PATH="$codex_bin:$PATH"
+          "$TEST_PYTHON" -I tests/test_plugin.py
 
       - name: Run repository checks
+        if: runner.os == 'Linux'
         run: pre-commit run --all-files
 
       - name: Scan the working tree for secrets
+        if: runner.os == 'Linux'
         run: pre-commit run betterleaks-working-tree --hook-stage manual --all-files
