@@ -1,6 +1,6 @@
 # Agentrc
 
-Agentrcは、Codex CLIで6つの役割を使い、調査、要件検証、実装、テスト、独立レビューを進める委譲プラグインです。
+Agentrcは、Codex CLIでサブエージェントへの委譲を手動で起動するプラグインです。6つの役割を使って、調査、要件検証、実装、テスト、独立レビューを進めます。
 
 旧版の `./codex/setup.sh` で配備した設定を使っている場合は、更新、チェックアウトの移動、プラグインの登録より先に、旧版の管理リンクを解除してください。[旧版からの移行](#旧版からの移行)
 
@@ -28,19 +28,15 @@ codex plugin list --marketplace agentrc
 
 ## 使い方
 
-委譲を依頼するときは、新しい依頼で `$agentrc:delegation` を指定します。Codex CLIで `$` を入力し、Agentrcの `delegation` を選べます。
+通常の依頼ではAgentrcは起動しません。Agentrcで委譲するには、依頼文で `$agentrc:swarm` を指定します。Codex CLIで `$` を入力し、Agentrcの `swarm` を選べます。
 
-> `$agentrc:delegation` このリポジトリのREADMEにある開発時の検証手順を、サブエージェントに読み取り専用で調べさせてください。結果には根拠のファイルと行を含めてください。
+> `$agentrc:swarm` このリポジトリのREADMEにある開発時の検証手順を、サブエージェントに読み取り専用で調べさせてください。結果には根拠のファイルと行を含めてください。
 
 Skillは汎用サブエージェントに6つの役割（`analyst`、`validator`、`implementer`、`tester`、`reviewer`、`security-reviewer`）の担当範囲と作業規約を渡します。親は要件と結果を統合します。実行担当（T1〜T5）、通常レビュー（R1〜R4）、セキュリティレビュー（S1・S2）のモデル選択を案内します。本Skillの同時起動上限は3で、実行環境の上限がより低ければその値を使います。サブエージェントの権限と隔離は実行環境の設定に従います。
 
-常時利用する範囲は、その範囲に適用される `AGENTS.md` で委譲を明示的に許可したうえで指定します。
-
-```md
-このリポジトリの調査・実装・テスト・レビューでは、必要な作業をサブエージェントに委譲することを許可する。担当の選定と進行には `$agentrc:delegation` を使う。
-```
-
 ## 更新・解除
+
+0.3.0から、委譲を依頼する際の指定は `$agentrc:swarm` です。以前の手順に従って `AGENTS.md` に `$agentrc:delegation` を常時使う指示を追加した場合は、更新時に該当する指示を削除してください。
 
 GitHub版は、マーケットプレイスをアップグレードしてからプラグインを解除・再追加します。
 
@@ -56,6 +52,8 @@ codex plugin add agentrc@agentrc
 codex plugin remove agentrc@agentrc
 codex plugin add agentrc@agentrc
 ```
+
+更新後は新しいCodexセッションを開きます。
 
 利用を終えるときはプラグインを解除し、不要ならマーケットプレイスも削除します。
 
