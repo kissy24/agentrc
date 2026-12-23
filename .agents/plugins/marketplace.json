@@ -1,0 +1,20 @@
+{
+  "name": "agentrc",
+  "interface": {
+    "displayName": "Agentrc"
+  },
+  "plugins": [
+    {
+      "name": "agentrc",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agentrc"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

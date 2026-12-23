@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -56,6 +55,7 @@ jobs:
           bash -n codex/setup.sh
           bash -n codex/uninstall.sh
           /usr/bin/python3 -I codex/test_links.py
+          /usr/bin/python3 -I tests/test_plugin.py
 
       - name: Run repository checks
         run: pre-commit run --all-files
