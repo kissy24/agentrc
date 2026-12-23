@@ -1,8 +1,10 @@
-# Agentrc
+<p align="center">
+  <img src="assets/agentrc.svg" width="88" alt="担当へ分岐する端末アイコン">
+</p>
 
-Agentrcは、Codex CLIでサブエージェントへの委譲を手動で起動するプラグインです。
+<h1 align="center">Agentrc</h1>
 
-旧版の `./codex/setup.sh` を使った場合は、チェックアウトの更新・移動やプラグイン登録の前に[旧版の管理リンクを解除](https://github.com/kissy24/agentrc/blob/16feaf39d63c4f49af8661df709e718592b22974dbef7eb62cc79650e6f04617/README.md#旧版からの移行)してください。
+<p align="center">Codex CLIで作業をサブエージェントに委譲するプラグインです。</p>
 
 ## 導入
 
@@ -15,13 +17,7 @@ codex plugin add agentrc@agentrc
 
 新しいCodexセッションで、依頼文に `$agentrc:swarm` を指定します。
 
-## 開発時の検証
-
-Python 3.11以上が必要です。
-
-```sh
-python3 -I tests/test_plugin.py
-git diff --check
-pre-commit run --all-files
-pre-commit run betterleaks-working-tree --hook-stage manual --all-files
+```text
+$agentrc:swarm このリポジトリを読み取り専用で調べてください。
+Agentrcに任せられる作業を、依頼文の例と一緒に教えてください。
 ```

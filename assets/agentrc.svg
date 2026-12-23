@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Agentrc branching terminal</title>
+  <rect width="96" height="96" rx="22" fill="#14263D"/>
+  <rect x="18" y="20" width="60" height="56" rx="9" fill="none" stroke="#F7F9FC" stroke-width="4"/>
+  <path d="M28 41l8 7-8 7" fill="none" stroke="#7DE3C3" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
+  <path d="M43 48H65M51 48V33H65M51 48V63H65" fill="none" stroke="#F7F9FC" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+  <circle cx="65" cy="33" r="4" fill="#7DE3C3"/>
+  <circle cx="65" cy="48" r="4" fill="#7DE3C3"/>
+  <circle cx="65" cy="63" r="4" fill="#7DE3C3"/>
+</svg>
