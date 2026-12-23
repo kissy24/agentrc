@@ -1,13 +1,13 @@
 {
   "name": "agentrc",
-  "version": "0.2.0",
-  "description": "Codexで調査、実装、テスト、独立レビューをサブエージェントに委譲するためのSkill。",
+  "version": "0.3.0",
+  "description": "Codexで調査、実装、テスト、独立レビューをサブエージェントに明示的に委譲するためのSkill。",
   "author": {
     "name": "kissy24"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "Agentrc",
-    "shortDescription": "独立したサブエージェントへの委譲"
+    "shortDescription": "サブエージェントへの委譲を手動で起動"
   }
 }
