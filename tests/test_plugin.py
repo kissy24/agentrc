@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -16,7 +17,31 @@ MARKETPLACE = Path(".agents/plugins/marketplace.json")
 PLUGIN = Path("plugins/agentrc")
 MANIFEST = Path(".codex-plugin/plugin.json")
 SKILL = Path("skills/delegation/SKILL.md")
-PACKAGE_FILES = {MANIFEST, SKILL}
+ROLE_CHECKS = {
+    "analyst": ("原因", "仮説", "代替案"),
+    "validator": ("原依頼", "受け入れ条件", "未確認"),
+    "implementer": ("割り当て", "テスト担当", "検証結果"),
+    "tester": ("期待結果", "境界値", "再現"),
+    "reviewer": ("差分", "回帰|既存機能", "重大|重要度"),
+    "security-reviewer": ("信頼境界", "認証|認可", "復旧"),
+}
+MODEL_SELECTION = SKILL.parent / "references/model-selection.md"
+REVIEW_POLICY = SKILL.parent / "references/review-policy.md"
+ROLE_FILES = {name: SKILL.parent / "roles" / f"{name}.md" for name in ROLE_CHECKS}
+PACKAGE_FILES = {MANIFEST, SKILL, MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()}
+TIERS = {
+    "T1": ("gpt-6-luna", "high"),
+    "T2": ("gpt-6.2-sol", "medium"),
+    "T3": ("gpt-6.2-sol", "high"),
+    "T4": ("gpt-6.3-astra", "medium"),
+    "T5": ("gpt-6.3-astra", "high"),
+    "R1": ("gpt-6.2-sol", "medium"),
+    "R2": ("gpt-6.2-sol", "high"),
+    "R3": ("gpt-6.3-astra", "medium"),
+    "R4": ("gpt-6.3-astra", "high"),
+    "S1": ("gpt-6.3-astra", "medium"),
+    "S2": ("gpt-6.3-astra", "high"),
+}
 PLUGIN_ID = "agentrc@agentrc"
 CODEX = shutil.which("codex")
 
@@ -25,10 +50,14 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def read_package_text(path):
+    return (ROOT / PLUGIN / path).read_text(encoding="utf-8")
+
+
 class PluginPackage(unittest.TestCase):
     def test_marketplace_resolves_to_the_bundled_plugin(self):
-        for path in (ROOT / MARKETPLACE, *(ROOT / MARKETPLACE).parents[:2], ROOT / PLUGIN, ROOT / "plugins"):
-            self.assertFalse(path.is_symlink(), path)
+        for relative in (MARKETPLACE, MARKETPLACE.parent, Path(".agents"), PLUGIN, PLUGIN.parent):
+            self.assertFalse((ROOT / relative).is_symlink(), relative)
         marketplace = read_json(ROOT / MARKETPLACE)
         self.assertEqual(marketplace["name"], "agentrc")
         entry, = marketplace["plugins"]
@@ -58,9 +87,13 @@ class PluginPackage(unittest.TestCase):
 
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
+        skill = read_package_text(SKILL)
+        for document in (MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()):
+            with self.subTest(document=document):
+                self.assertIn(f"]({document.relative_to(SKILL.parent).as_posix()})", skill)
         for relative in sorted(PACKAGE_FILES - {MANIFEST}):
             path = package / relative
-            content = path.read_text(encoding="utf-8")
+            content = read_package_text(relative)
             if relative == SKILL:
                 header = re.match(r"\A---\n(.+?)\n---\n(.+)", content, re.DOTALL)
                 self.assertIsNotNone(header, path)
@@ -74,6 +107,43 @@ class PluginPackage(unittest.TestCase):
                 self.assertTrue(destination.is_relative_to(package), (path, link))
                 self.assertTrue(destination.is_file(), (path, link))
 
+    def test_role_documents_define_distinct_scopes(self):
+        for role, checks in ROLE_CHECKS.items():
+            with self.subTest(role=role):
+                instructions = read_package_text(ROLE_FILES[role])
+                for check in (*checks, "再委譲", "マージ", "配備"):
+                    self.assertRegex(instructions, check)
+                if role not in ("implementer", "tester"):
+                    self.assertRegex(instructions, "読み取り専用|(?:ファイル|成果物)の?変更")
+
+    def test_model_and_review_tiers(self):
+        rows = {}
+        for line in read_package_text(MODEL_SELECTION).splitlines():
+            match = re.match(r"\|\s*([TRS]\d+)\s*\|\s*`?([^|`\s]+)`?\s*\|\s*`?([^|`\s]+)`?\s*\|", line)
+            if match:
+                tier, model, effort = match.groups()
+                self.assertNotIn(tier, rows)
+                rows[tier] = (model, effort)
+        self.assertEqual(rows, TIERS)
+
+    def test_delegation_and_independent_review_rules(self):
+        skill = read_package_text(SKILL)
+        for required in ("汎用", "受け入れ条件", "再委譲", "委譲実績", "起動数（親を除く）"):
+            self.assertIn(required, skill)
+        self.assertRegex(skill, r"本文[^。\n]*起動[^。\n]*")
+        no_history = r"""fork_turns\s*[:=]\s*["']none["']"""
+        self.assertRegex(skill, no_history)
+        reviews = read_package_text(REVIEW_POLICY)
+        for required in (
+            r"別(?:の)?\s*スレッド", no_history, "自己評価",
+            r"実装前[^。]*S2", r"実装後[^。]*S2", r"通常(?:の独立)?レビュー",
+        ):
+            self.assertRegex(reviews, required)
+        for relative in PACKAGE_FILES - {MANIFEST}:
+            content = read_package_text(relative)
+            assigned_types = re.findall(r"""agent_type["']?\s*[:=]\s*["']([a-z-]+)["']""", content)
+            self.assertLessEqual(set(assigned_types), {"default"}, relative)
+
 
 @unittest.skipUnless(CODEX, "Codex CLIがPATHにありません")
 class PluginCLI(unittest.TestCase):
@@ -84,19 +154,18 @@ class PluginCLI(unittest.TestCase):
         self.source = self.root / "marketplace source"
         self.target = self.root / "codex config"
         self.work = self.root / "work"
-        home = self.root / "home"
-        for directory in (self.target, self.work, home):
+        self.home = self.root / "home"
+        for directory in (self.target, self.work, self.home):
             directory.mkdir()
-        self.home = home
         self.env = {
             "PATH": os.environ.get("PATH", os.defpath),
-            "HOME": str(home),
+            "HOME": str(self.home),
             "CODEX_HOME": str(self.target),
             "TMPDIR": str(self.root),
-            "XDG_CACHE_HOME": str(home / ".cache"),
-            "XDG_CONFIG_HOME": str(home / ".config"),
-            "XDG_DATA_HOME": str(home / ".local/share"),
-            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
         }
         (self.source / MARKETPLACE).parent.mkdir(parents=True)
         shutil.copyfile(ROOT / MARKETPLACE, self.source / MARKETPLACE)
@@ -110,8 +179,7 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{args}\n{result.stderr}")
         return json.loads(result.stdout)
 
-    def skill_is_visible(self):
-        prompt = self.invoke("debug", "prompt-input")
+    def skill_is_visible(self, prompt):
         return any(
             "agentrc:delegation" in content.get("text", "")
             for item in prompt if item.get("type") == "message"
@@ -130,16 +198,30 @@ class PluginCLI(unittest.TestCase):
         self.invoke("plugin", "marketplace", "remove", "agentrc", "--json")
 
     def test_install_discovery_and_removal(self):
-        self.assertFalse(self.skill_is_visible())
+        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input")))
         installed = self.register_and_install()
         self.assertTrue(installed.resolve().is_relative_to(self.target), installed)
         for relative in PACKAGE_FILES:
-            self.assertEqual((installed / relative).read_bytes(), (self.source / PLUGIN / relative).read_bytes())
-        self.assertTrue(self.skill_is_visible())
+            self.assertEqual(
+                (installed / relative).read_bytes(),
+                (self.source / PLUGIN / relative).read_bytes(),
+                relative,
+            )
+        prompt = self.invoke("debug", "prompt-input")
+        self.assertTrue(self.skill_is_visible(prompt))
+        spawn = [
+            tool
+            for item in prompt if item.get("type") == "additional_tools"
+            for namespace in item["tools"] if namespace["name"] == "collaboration"
+            for tool in namespace["tools"] if tool["name"] == "spawn_agent"
+        ]
+        self.assertEqual(len(spawn), 1)
+        parameters = spawn[0]["parameters"]["properties"]
+        self.assertLessEqual({"message", "model", "reasoning_effort", "fork_turns"}, set(parameters))
 
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
-        self.assertFalse(self.skill_is_visible())
+        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input")))
         marketplaces = self.invoke("plugin", "marketplace", "list", "--json")
         self.assertEqual(marketplaces["marketplaces"], [])
 
@@ -147,12 +229,16 @@ class PluginCLI(unittest.TestCase):
         config = self.target / "config.toml"
         settings = 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "medium"\n'
         config.write_text(settings, encoding="utf-8")
+        original_settings = tomllib.loads(settings)
+        store = self.home / ".codex-retrospective"
+        store.mkdir(mode=0o700)
         fixtures = {
             self.target / "agents/reviewer.toml": b'name = "reviewer"\n',
             self.target / "AGENTS.md": b"Personal project rules\n",
             self.target / "hooks.json": b'{"hooks":{}}\n',
             self.target / "skills/retrospective/SKILL.md": b"Old personal skill\n",
-            self.home / ".codex-retrospective" / ("a" * 32 + ".json"): b'{"kind":"implementation"}\n',
+            store / ("a" * 32 + ".json"): b'{"kind":"implementation"}\n',
+            store / "stop.enabled": b"",
         }
         for path, data in fixtures.items():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,11 +248,15 @@ class PluginCLI(unittest.TestCase):
         for step in (self.register_and_install, self.remove_plugin_and_marketplace):
             with self.subTest(step=step.__name__):
                 step()
-                for setting, value in tomllib.loads(settings).items():
-                    self.assertEqual(tomllib.loads(config.read_text(encoding="utf-8"))[setting], value)
+                current_settings = tomllib.loads(config.read_text(encoding="utf-8"))
+                for setting, value in original_settings.items():
+                    self.assertEqual(current_settings[setting], value, setting)
+                self.assertEqual(stat.S_IMODE(store.lstat().st_mode), 0o700)
                 for path, data in fixtures.items():
+                    mode = path.lstat().st_mode
+                    self.assertTrue(stat.S_ISREG(mode), path)
+                    self.assertEqual(stat.S_IMODE(mode), 0o600, path)
                     self.assertEqual(path.read_bytes(), data, path)
-                    self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
 
 
 if __name__ == "__main__":
