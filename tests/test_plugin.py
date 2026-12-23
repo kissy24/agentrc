@@ -17,6 +17,7 @@ MARKETPLACE = Path(".agents/plugins/marketplace.json")
 PLUGIN = Path("plugins/agentrc")
 MANIFEST = Path(".codex-plugin/plugin.json")
 SKILL = Path("skills/swarm/SKILL.md")
+DOCSLIM = Path("skills/docslim/SKILL.md")
 SKILL_POLICY = SKILL.parent / "agents/openai.yaml"
 ROLE_CHECKS = {
     "analyst": ("原因", "仮説", "代替案"),
@@ -29,7 +30,7 @@ ROLE_CHECKS = {
 MODEL_SELECTION = SKILL.parent / "references/model-selection.md"
 REVIEW_POLICY = SKILL.parent / "references/review-policy.md"
 ROLE_FILES = {name: SKILL.parent / "roles" / f"{name}.md" for name in ROLE_CHECKS}
-SKILL_DOCUMENTS = {SKILL, MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()}
+SKILL_DOCUMENTS = {SKILL, DOCSLIM, MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()}
 PACKAGE_FILES = {MANIFEST, SKILL_POLICY, *SKILL_DOCUMENTS}
 TIERS = {
     "T1": ("gpt-6-luna", "high"),
@@ -96,10 +97,10 @@ class PluginPackage(unittest.TestCase):
         for relative in sorted(SKILL_DOCUMENTS):
             path = package / relative
             content = read_package_text(relative)
-            if relative == SKILL:
+            if relative in (SKILL, DOCSLIM):
                 header = re.match(r"\A---\n(.+?)\n---\n(.+)", content, re.DOTALL)
                 self.assertIsNotNone(header, path)
-                self.assertRegex(header[1], r"(?m)^name: swarm\s*$")
+                self.assertRegex(header[1], rf"(?m)^name: {relative.parent.name}\s*$")
                 self.assertRegex(header[1], r"(?m)^description:[ \t]*\S")
                 self.assertTrue(header[2].strip(), path)
             for link in re.findall(r"\]\(([^)\s]+)\)", content):
@@ -109,7 +110,7 @@ class PluginPackage(unittest.TestCase):
                 self.assertTrue(destination.is_relative_to(package), (path, link))
                 self.assertTrue(destination.is_file(), (path, link))
 
-    def test_skill_disables_implicit_invocation(self):
+    def test_swarm_disables_implicit_invocation(self):
         self.assertRegex(read_package_text(SKILL_POLICY), r"(?m)^policy:\n  allow_implicit_invocation: false$")
 
     def test_role_documents_define_distinct_scopes(self):
@@ -184,12 +185,12 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{args}\n{result.stderr}")
         return json.loads(result.stdout)
 
-    def skill_is_visible(self, prompt):
+    def skill_is_visible(self, prompt, *names):
         return any(
             name in content.get("text", "")
             for item in prompt if item.get("type") == "message"
             for content in item.get("content", [])
-            for name in ("agentrc:swarm", "agentrc:delegation")
+            for name in names
         )
 
     def register_and_install(self):
@@ -203,8 +204,11 @@ class PluginCLI(unittest.TestCase):
         self.invoke("plugin", "remove", PLUGIN_ID, "--json")
         self.invoke("plugin", "marketplace", "remove", "agentrc", "--json")
 
-    def test_install_removal_and_no_implicit_skill(self):
-        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input")))
+    def test_install_removal_and_skill_visibility(self):
+        hidden_skills = ("agentrc:swarm", "agentrc:delegation")
+        docslim = "agentrc:docslim"
+        all_skills = (*hidden_skills, docslim)
+        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input"), *all_skills))
         installed = self.register_and_install()
         self.assertTrue(installed.resolve().is_relative_to(self.target), installed)
         for relative in PACKAGE_FILES:
@@ -219,7 +223,8 @@ class PluginCLI(unittest.TestCase):
         self.assertTrue(plugin["enabled"])
 
         prompt = self.invoke("debug", "prompt-input", "READMEを調べてください。")
-        self.assertFalse(self.skill_is_visible(prompt))
+        self.assertFalse(self.skill_is_visible(prompt, *hidden_skills))
+        self.assertTrue(self.skill_is_visible(prompt, docslim))
         spawn = [
             tool
             for item in prompt if item.get("type") == "additional_tools"
@@ -232,7 +237,7 @@ class PluginCLI(unittest.TestCase):
 
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
-        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input")))
+        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input"), *all_skills))
         marketplaces = self.invoke("plugin", "marketplace", "list", "--json")
         self.assertEqual(marketplaces["marketplaces"], [])
 
