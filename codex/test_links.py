@@ -118,6 +118,32 @@ class CodexLinks(unittest.TestCase):
             self.assertEqual((target / name).read_text(), "unmanaged")
         self.assertFalse(self.target.exists())
 
+    def test_preserves_existing_retrospective_data(self):
+        store = self.home / ".codex-retrospective"
+        store.mkdir(mode=0o700)
+        fixtures = {
+            store / ("a" * 32 + ".json"): b'{"kind":"implementation"}\n',
+            store / ("usage-" + "b" * 64 + ".json"): b'{"token_usage":null}\n',
+            store / "stop.enabled": b"",
+            self.target / "skills/retrospective/SKILL.md": b"Existing personal skill\n",
+            self.target / "hooks.json": b'{"hooks":{}}\n',
+        }
+        for path, contents in fixtures.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+            path.chmod(0o600)
+
+        for args, remove in (((), False), (("--force",), False), ((), True), ((), True)):
+            with self.subTest(args=args, remove=remove):
+                self.invoke(*args, remove=remove)
+                self.assertEqual(stat.S_IMODE(store.lstat().st_mode), 0o700)
+                self.assertCountEqual(store.iterdir(), [path for path in fixtures if path.parent == store])
+                for path, contents in fixtures.items():
+                    mode = path.lstat().st_mode
+                    self.assertTrue(stat.S_ISREG(mode), path)
+                    self.assertEqual(stat.S_IMODE(mode), 0o600, path)
+                    self.assertEqual(path.read_bytes(), contents, path)
+
     def test_migrates_role_links_from_same_checkout(self):
         alias = self.home / "workspace link"
         alias.symlink_to(self.source)
