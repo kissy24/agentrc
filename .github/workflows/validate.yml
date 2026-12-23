@@ -50,7 +50,22 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.python }}-${{ steps.versions.outputs.pre-commit }}-${{ steps.versions.outputs.go }}-${{ hashFiles('.pre-commit-config.yaml', '.github/workflows/validate.yml') }}
 
       - name: Run plugin tests
-        run: /usr/bin/python3 -I tests/test_plugin.py
+        shell: bash
+        run: |
+          codex_dir="$(mktemp -d "$RUNNER_TEMP/codex.XXXXXX")"
+          trap 'rm -rf "$codex_dir"' EXIT
+          codex_binary=codex-x86_64-unknown-linux-musl
+          codex_archive="$codex_dir/$codex_binary.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --output "$codex_archive" \
+            "https://github.com/openai/codex/releases/download/rust-v0.180.0/$codex_binary.tar.gz"
+          printf '%s  %s\n' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008' "$codex_archive" \
+            | sha256sum --check
+          tar -xzf "$codex_archive" -C "$codex_dir" "$codex_binary"
+          install -m 0755 "$codex_dir/$codex_binary" "$codex_dir/codex"
+          export PATH="$codex_dir:$PATH"
+          "$codex_dir/codex" --version
+          /usr/bin/python3 -I tests/test_plugin.py
 
       - name: Run repository checks
         run: pre-commit run --all-files
