@@ -113,6 +113,13 @@ class PluginPackage(unittest.TestCase):
     def test_swarm_disables_implicit_invocation(self):
         self.assertRegex(read_package_text(SKILL_POLICY), r"(?m)^policy:\n  allow_implicit_invocation: false$")
 
+    def test_swarm_session_policy(self):
+        instructions = read_package_text(SKILL)
+        self.assertIn("各セッションの開始時は無効", instructions)
+        self.assertIn("`$agentrc:swarm` を明示的に呼び出した依頼から有効", instructions)
+        self.assertIn("明示的に無効化を指示するまで、新しい依頼にも適用", instructions)
+        self.assertIn("無効化後は再び明示的に呼び出されるまで適用しない", instructions)
+
     def test_role_documents_define_distinct_scopes(self):
         for role, checks in ROLE_CHECKS.items():
             with self.subTest(role=role):
