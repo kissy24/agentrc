@@ -1,6 +1,6 @@
 {
   "name": "agentrc",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Codexでサブエージェントへの作業委譲とリポジトリの文書整理を支援するプラグイン。",
   "author": {
     "name": "kissy24"
