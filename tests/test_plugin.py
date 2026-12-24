@@ -113,6 +113,26 @@ class PluginPackage(unittest.TestCase):
     def test_swarm_disables_implicit_invocation(self):
         self.assertRegex(read_package_text(SKILL_POLICY), r"(?m)^policy:\n  allow_implicit_invocation: false$")
 
+    def test_swarm_uses_docslim_for_document_work_without_explicit_invocation(self):
+        instructions = read_package_text(SKILL)
+        policy, = (line for line in instructions.splitlines() if "../docslim/SKILL.md" in line)
+        for required in (
+            "文書の作成・更新・整理・レビュー",
+            "実装に伴う文書更新の要否を判断",
+            "明示的な呼び出しがなくても",
+            "適用する",
+            "依頼範囲を広げず",
+            "調査・レビューのみの依頼では編集しない",
+        ):
+            self.assertIn(required, policy)
+
+    def test_docslim_description_prioritizes_document_update_decisions(self):
+        instructions = read_package_text(DOCSLIM)
+        header = re.match(r"\A---\n(.+?)\n---\n", instructions, re.DOTALL)
+        self.assertIsNotNone(header)
+        self.assertIn("優先して使う", header[1])
+        self.assertIn("文書更新の要否", header[1])
+
     def test_swarm_session_policy(self):
         instructions = read_package_text(SKILL)
         self.assertIn("各セッションの開始時は無効", instructions)
