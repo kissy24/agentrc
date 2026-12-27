@@ -28,9 +28,11 @@ ROLE_CHECKS = {
     "security-reviewer": ("信頼境界", "認証|認可", "復旧"),
 }
 MODEL_SELECTION = SKILL.parent / "references/model-selection.md"
+OPERATIONS = SKILL.parent / "references/operations.md"
 REVIEW_POLICY = SKILL.parent / "references/review-policy.md"
 ROLE_FILES = {name: SKILL.parent / "roles" / f"{name}.md" for name in ROLE_CHECKS}
-SKILL_DOCUMENTS = {SKILL, DOCSLIM, MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()}
+REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY)
+SKILL_DOCUMENTS = {SKILL, DOCSLIM, *REFERENCE_FILES, *ROLE_FILES.values()}
 PACKAGE_FILES = {MANIFEST, SKILL_POLICY, *SKILL_DOCUMENTS}
 TIERS = {
     "T1": ("gpt-6-luna", "high"),
@@ -57,7 +59,18 @@ def read_package_text(path):
     return (ROOT / PLUGIN / path).read_text(encoding="utf-8")
 
 
+def policy_paragraphs(instructions):
+    paragraphs = re.split(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])", instructions)
+    return [re.sub(r"\s+", "", paragraph) for paragraph in paragraphs]
+
+
 class PluginPackage(unittest.TestCase):
+    def assert_policy_paragraph(self, paragraphs, *terms):
+        self.assertTrue(
+            any(all(term in paragraph for term in terms) for paragraph in paragraphs),
+            f"同じ段落に必要な条件がそろっていません（{'、'.join(terms)}）",
+        )
+
     def test_marketplace_resolves_to_the_bundled_plugin(self):
         for relative in (MARKETPLACE, MARKETPLACE.parent, Path(".agents"), PLUGIN, PLUGIN.parent):
             self.assertFalse((ROOT / relative).is_symlink(), relative)
@@ -91,7 +104,7 @@ class PluginPackage(unittest.TestCase):
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
         skill = read_package_text(SKILL)
-        for document in (MODEL_SELECTION, REVIEW_POLICY, *ROLE_FILES.values()):
+        for document in (*REFERENCE_FILES, *ROLE_FILES.values()):
             with self.subTest(document=document):
                 self.assertIn(f"]({document.relative_to(SKILL.parent).as_posix()})", skill)
         for relative in sorted(SKILL_DOCUMENTS):
@@ -140,6 +153,16 @@ class PluginPackage(unittest.TestCase):
         self.assertIn("明示的に無効化を指示するまで、新しい依頼にも適用", instructions)
         self.assertIn("無効化後は再び明示的に呼び出されるまで適用しない", instructions)
 
+    def test_pending_user_decision_stops_dependent_changes(self):
+        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        self.assert_policy_paragraph(paragraphs, "停止", "回答を受けるまで", "依存")
+        self.assert_policy_paragraph(paragraphs, "承認", "回答", "技術条件", "代用しない")
+
+    def test_handoff_preserves_unrun_checks_and_changed_requirements(self):
+        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        self.assert_policy_paragraph(paragraphs, "失敗", "未実行", "引き継", "必須", "次工程")
+        self.assert_policy_paragraph(paragraphs, "要件変更", "失効", "validator", "再照合")
+
     def test_role_documents_define_distinct_scopes(self):
         for role, checks in ROLE_CHECKS.items():
             with self.subTest(role=role):
@@ -159,9 +182,36 @@ class PluginPackage(unittest.TestCase):
                 rows[tier] = (model, effort)
         self.assertEqual(rows, TIERS)
 
+    def test_follow_up_requires_rechecking_independence_and_model_level(self):
+        paragraphs = policy_paragraphs(read_package_text(MODEL_SELECTION))
+        self.assert_policy_paragraph(paragraphs, "追加依頼", "独立性", "モデル水準", "再判定")
+        self.assert_policy_paragraph(paragraphs, "別PR", "新規起動")
+        self.assert_policy_paragraph(paragraphs, "指定値", "実効値", "未確認")
+
+    def test_destructive_tests_require_isolation_and_contamination_checks(self):
+        operations = read_package_text(OPERATIONS)
+        for variable in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            self.assertIn(f"`{variable}`", operations)
+        for invariant in ("一時チェックアウト", "作業ディレクトリ", "リンク", "隔離外への書き込み", "元の状態と照合"):
+            self.assertIn(invariant, operations)
+
+    def test_live_change_gates_precede_retiring_the_old_environment(self):
+        paragraphs = policy_paragraphs(read_package_text(OPERATIONS))
+        steps = (paragraph for paragraph in paragraphs if re.match(r"^\d+[.)]", paragraph))
+        gates = (
+            ("操作前", "通常レビュー", "S2", "復旧可能性"),
+            ("承認", "ユーザーに求めた確認"),
+            ("未実行", "次の変更を止め"),
+            ("必須検証", "旧環境を解除"),
+        )
+        for terms in gates:
+            with self.subTest(terms=terms):
+                # 一致した項目まで読み進め、次の条件は後続の項目で確認する。
+                self.assert_policy_paragraph(steps, *terms)
+
     def test_delegation_and_independent_review_rules(self):
         skill = read_package_text(SKILL)
-        for required in ("汎用", "受け入れ条件", "再委譲", "委譲実績", "起動数（親を除く）"):
+        for required in ("汎用", "受け入れ条件", "再委譲", "最大3件"):
             self.assertIn(required, skill)
         self.assertRegex(skill, r"本文[^。\n]*起動[^。\n]*")
         no_history = r"""fork_turns\s*[:=]\s*["']none["']"""
@@ -176,6 +226,17 @@ class PluginPackage(unittest.TestCase):
             content = read_package_text(relative)
             assigned_types = re.findall(r"""agent_type["']?\s*[:=]\s*["']([a-z-]+)["']""", content)
             self.assertLessEqual(set(assigned_types), {"default"}, relative)
+
+    def test_changed_security_boundary_invalidates_review_and_requires_another_s2(self):
+        paragraphs = policy_paragraphs(read_package_text(REVIEW_POLICY))
+        self.assert_policy_paragraph(paragraphs, "コミットSHA", "未追跡ファイル", "異なる版")
+        self.assert_policy_paragraph(paragraphs, "失効", "最終版", "S2", "再実施")
+        self.assert_policy_paragraph(paragraphs, "ID", "修正済み", "再確認済み", "判定根拠")
+
+    def test_delegation_reporting_counts_initial_and_follow_up_work(self):
+        skill = read_package_text(SKILL)
+        for term in ("委譲実績", "起動数（親を除く）", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
+            self.assertIn(term, skill)
 
 
 @unittest.skipUnless(CODEX, "Codex CLIがPATHにありません")
