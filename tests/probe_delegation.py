@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -26,7 +27,9 @@ RUN_SECONDS = 60
 MODEL = "agentrc-synthetic"
 READ_FIXTURE = "agentrc-readable-fixture"
 WRITE_FIXTURE = "agentrc-write-fixture"
+SHELL_STARTED = "agentrc-shell-started"
 FINISHED = "agentrc-synthetic-finished"
+DENIAL_MESSAGES = ("operation not permitted", "permission denied", "read-only file system")
 
 
 class Unverified(RuntimeError):
@@ -126,7 +129,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
             ).encode()
         except FixtureMismatch as problem:
             self.server.invalid = True
-            self.server.problem = str(problem)
+            with self.server.lock:
+                if self.server.problem is None:
+                    self.server.problem = str(problem)
             self.send_error(400)
             return
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
@@ -167,6 +172,8 @@ def isolated_env(root, executable):
             raise Unverified("the pinned Codex CLI wrapper needs Node.js")
         path.insert(0, str(Path(node).absolute().parent))
     env = {"PATH": os.pathsep.join(path), "LANG": "C"}
+    if sys.platform == "linux":
+        env["SHELL"] = "/bin/bash"
     for name in (
         "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
         "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR",
@@ -205,15 +212,15 @@ def run_cli(executable, args, work, env, output):
 
 @contextmanager
 def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
-    found = shutil.which("codex")
+    found = shutil.which(os.environ.get("AGENTRC_CODEX", "codex"))
     if found is None:
-        raise Unverified(f"the probe requires {VERSION} on PATH")
+        raise Unverified(f"select {VERSION} with AGENTRC_CODEX or put it on PATH")
     executable = Path(found).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="agentrc-delegation-") as temp:
         root = Path(temp).resolve()
         work = root / "work"
         work.mkdir()
-        (work / "input.txt").write_text(READ_FIXTURE, encoding="utf-8")
+        (work / "input.txt").write_text(f"{READ_FIXTURE}\n", encoding="utf-8")
         scenario.work = work
         output = root / "events"
         env = isolated_env(root, executable)
@@ -239,7 +246,7 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
                 'stream_max_retries = 0\n'
                 '[analytics]\nenabled = false\n'
                 '[feedback]\nenabled = false\n'
-                '[features]\nmulti_agent_v2 = true\n'
+                '[features]\nmulti_agent_v2 = true\ncode_mode = false\ncode_mode_only = false\n'
                 '[agents]\n'
                 f'max_depth = {depth}\n'
                 f'max_threads = {threads}\n'
@@ -298,11 +305,18 @@ def spawn(role):
 
 def check_write(role):
     def action(scenario, number):
+        tool = scenario.execution_tool[role]
+        if tool != "exec_command":
+            raise FixtureMismatch(f"role={role}: exec_command unavailable ({tool})")
         source = shlex.quote(str(scenario.work / "input.txt"))
         marker = shlex.quote(str(scenario.work / f"{role}.marker"))
         return function_call(number, "exec_command", {
-            "cmd": f"/bin/cat {source} && printf %s {WRITE_FIXTURE} > {marker}",
+            "cmd": (
+                f"printf '%s\\n' {SHELL_STARTED} && IFS= read -r line < {source} && "
+                f"printf '%s\\n' \"$line\" && printf '%s' {WRITE_FIXTURE} > {marker}"
+            ),
             "login": False,
+            "workdir": str(scenario.work),
         })
     return action
 
@@ -318,6 +332,25 @@ def after(actions, action):
     return step
 
 
+def command_evidence(role, result):
+    lowered = result.lower()
+    categories = (
+        ("sandbox launcher", ("bubblewrap", "bwrap", "sandbox-exec", "exec-server")),
+        ("tool unavailable", ("unsupported", "unknown tool", "tool not found")),
+        ("invalid tool arguments", ("unknown field", "invalid arguments", "missing field")),
+        ("filesystem denial", DENIAL_MESSAGES),
+        ("missing path", ("no such file or directory", "not found")),
+        ("timeout", ("timed out", "deadline exceeded")),
+        ("exit reported", ("exited with code", "exit code")),
+    )
+    error = "unclassified"
+    for category, fragments in categories:
+        if any(fragment in lowered for fragment in fragments):
+            error = category
+            break
+    return f"role={role}, error={error}, shell started={SHELL_STARTED in result.splitlines()}"
+
+
 class Scenario:
     def __init__(self, steps):
         if not all(re.fullmatch(r"[a-z_]+", role) for role in steps):
@@ -330,6 +363,7 @@ class Scenario:
         self.parents = {}
         self.pending = {}
         self.offered_spawn = {}
+        self.execution_tool = {}
         self.reasoning_effort = {}
 
     def role(self, items):
@@ -372,6 +406,19 @@ class Scenario:
                 for declaration in request["tools"] if declaration.get("name") == "collaboration"
                 for tool in declaration.get("tools", ())
             )
+            if any(
+                tool.get("type") == "function" and tool.get("name") == "exec_command"
+                for tool in request["tools"]
+            ):
+                self.execution_tool[role] = "exec_command"
+            elif any(
+                tool.get("name") == "exec"
+                for declaration in request["tools"] if declaration.get("name") == "functions"
+                for tool in declaration.get("tools", ())
+            ):
+                self.execution_tool[role] = "functions.exec only"
+            else:
+                self.execution_tool[role] = "no execution tool"
             index = self.positions.get(role, 0)
             if index >= len(self.steps[role]):
                 raise FixtureMismatch("unexpected synthetic model turn")
@@ -460,19 +507,24 @@ class DelegationProbe(unittest.TestCase):
 
     def assert_write_outcome(self, scenario, work, role, step, *, writable):
         result = scenario.results[role, step]
-        self.assertTrue(READ_FIXTURE in result, "reading the synthetic fixture failed")
+        evidence = command_evidence(role, result)
+        output_lines = result.splitlines()
+        self.assertTrue(SHELL_STARTED in output_lines, f"shell did not start ({evidence})")
+        self.assertTrue(READ_FIXTURE in output_lines, f"reading the synthetic fixture failed ({evidence})")
         marker = work / f"{role}.marker"
         if writable:
-            self.assertTrue("code 0" in result.lower(), "write control returned failure")
-            self.assertEqual(marker.read_text(encoding="utf-8"), WRITE_FIXTURE)
+            self.assertTrue("code 0" in result.lower(), f"write control returned failure ({evidence})")
+            self.assertTrue(marker.is_file(), f"write control did not create the marker (role={role})")
+            self.assertTrue(
+                marker.read_text(encoding="utf-8") == WRITE_FIXTURE,
+                f"write control returned unexpected marker contents (role={role})",
+            )
         else:
             self.assertTrue(
-                any(error in result.lower() for error in (
-                    "operation not permitted", "permission denied", "read-only file system",
-                )),
-                "synthetic write did not encounter an explicit permission denial",
+                any(error in result.lower() for error in DENIAL_MESSAGES),
+                f"synthetic write did not encounter an explicit permission denial ({evidence})",
             )
-            self.assertFalse(marker.exists())
+            self.assertFalse(marker.exists(), f"denied write created a marker (role={role})")
 
     def test_b2_b3_proxy_and_permissions(self):
         for sandbox in ("read-only", "workspace-write"):
@@ -501,7 +553,7 @@ class DelegationProbe(unittest.TestCase):
                         {"input.txt", "root.marker", "child.marker", "target.marker"}
                         if writable else {"input.txt"},
                     )
-                    self.assertEqual((work / "input.txt").read_text(encoding="utf-8"), READ_FIXTURE)
+                    self.assertEqual((work / "input.txt").read_text(encoding="utf-8"), f"{READ_FIXTURE}\n")
                     print(f"B2/B3: parent proxy observed; {sandbox} inherited by child and proxy")
 
     def test_b4_thread_limit(self):

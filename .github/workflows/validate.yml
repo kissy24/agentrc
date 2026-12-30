@@ -89,7 +89,7 @@ jobs:
             permission_cli="$codex_dir/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
           fi
           "$TEST_PYTHON" -I tests/probe_permissions.py --codex "$permission_cli"
-          "$TEST_PYTHON" -I tests/probe_delegation.py
+          AGENTRC_CODEX="$permission_cli" "$TEST_PYTHON" -I tests/probe_delegation.py
 
       - name: Test release workflow offline
         if: runner.os == 'Linux'
