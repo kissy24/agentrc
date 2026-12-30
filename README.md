@@ -37,3 +37,9 @@ $agentrc:docslim 今回の変更で追加した文書を見直し、
 $agentrc:docslim リポジトリの文書全体を編集せずにレビューしてください。
 廃止できる文書やディレクトリも検討し、推奨する構成と変更の制約・影響を教えてください。
 ```
+
+## リリース
+
+配布するPRで [plugin.json](plugins/agentrc/.codex-plugin/plugin.json) の `version` を新しい `X.Y.Z` に更新します。`main` にマージすると、UbuntuとmacOSの検証に合格したコミットに `vX.Y.Z` タグを付け、リリースノート付きのGitHub Releaseを正式公開します。版が変わらない場合は公開をスキップします。
+
+公開に失敗した場合や検証中に `main` が進んだ場合は、現在の `main` の内容・版・既存タグとRelease（下書き含む）を確認し、[リリースワークフロー](https://github.com/kissy24/agentrc/actions/workflows/release.yml) を `main` で手動実行します。作成済みのタグは、同じコミットを直接指し、同版のReleaseがない場合だけ再利用できます。別のコミットを指す場合はタグを動かさず、新しい版でPRを作成します。

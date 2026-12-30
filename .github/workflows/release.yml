@@ -1,65 +1,133 @@
-name: Prepare Release Draft
+name: Publish Release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-draft
-  cancel-in-progress: false
-
 jobs:
+  plan:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && !github.event.deleted && !github.event.forced))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Determine the release version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          manifest=plugins/agentrc/.codex-plugin/plugin.json
+
+          version_at() {
+            if ! gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/$manifest?ref=$1" \
+              | jq -ers 'select(length == 1) | .[0].version | strings
+                | select(test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))'; then
+              echo "::error::Could not read an X.Y.Z version from the plugin manifest at $1." >&2
+              return 1
+            fi
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
+            [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ || "$BEFORE_SHA" =~ ^0+$ ]]; then
+            echo '::error::The push has no valid previous commit.'
+            exit 1
+          fi
+
+          version="$(version_at "$GITHUB_SHA")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            previous="$(version_at "$BEFORE_SHA")"
+            if [[ "$version" == "$previous" ]]; then
+              exit 0
+            fi
+            if ! jq -en --arg version "$version" --arg previous "$previous" '
+              def version_key: split(".") | map([length, .]);
+              ($version | version_key) > ($previous | version_key)' >/dev/null; then
+              echo "::error::The plugin version decreased from $previous to $version."
+              exit 1
+            fi
+          fi
+
+          printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
+
   validate:
-    if: github.ref == 'refs/heads/main'
+    needs: plan
+    if: needs.plan.outputs.tag != ''
     uses: ./.github/workflows/validate.yml
     with:
       include_macos: true
 
-  draft:
-    needs: validate
+  publish:
+    needs: [plan, validate]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
 
     steps:
-      - name: Verify the target and create a release draft
+      - name: Verify the target and publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           api="repos/$GITHUB_REPOSITORY"
-          manifest=plugins/agentrc/.codex-plugin/plugin.json
-          if ! version="$(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/$manifest?ref=$GITHUB_SHA" \
-            | jq -er '.version | select(type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))')"; then
-            echo '::error::Could not read an X.Y.Z version from the plugin manifest.'
+          tag_ref="refs/tags/$TAG"
+
+          if ! tag_matches="$(gh api "$api/git/matching-refs/tags/$TAG" \
+            | jq -er --arg ref "$tag_ref" '
+              select(type == "array" and all(.[]; (.ref | type) == "string"))
+              | map(select(.ref == $ref)) | length | select(. <= 1)')"; then
+            echo "::error::Could not check whether tag $TAG exists."
             exit 1
           fi
-          tag="v$version"
-
-          if ! gh api "$api/git/matching-refs/tags/$tag" \
-            | jq -e --arg ref "refs/tags/$tag" \
-              'type == "array" and all(.[]; (.ref | type) == "string" and .ref != $ref)' >/dev/null; then
-            echo "::error::Could not verify that tag $tag is unused."
+          if [[ "$tag_matches" == 1 && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "::error::Tag $TAG already exists."
             exit 1
           fi
 
           if ! gh api "$api/releases?per_page=100" --paginate --slurp \
-            | jq -e --arg tag "$tag" \
-              'type == "array" and length > 0 and all(.[];
-                type == "array" and all(.[]; (.tag_name | type) == "string" and .tag_name != $tag))' >/dev/null; then
-            echo "::error::Could not verify that no release or draft uses $tag."
+            | jq -e --arg tag "$TAG" '
+              def version_key: ltrimstr("v") | split(".") | map([length, .]);
+              type == "array" and length > 0 and all(.[]; type == "array") and all(.[][];
+                (.tag_name | type) == "string" and .tag_name != $tag and
+                (.draft | type) == "boolean" and (.prerelease | type) == "boolean" and
+                (.draft or .prerelease or
+                  (.tag_name | test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z") | not) or
+                  (.tag_name | version_key) < ($tag | version_key)))' >/dev/null; then
+            echo "::error::Could not verify that $TAG is unused by releases and drafts and is newer than all published versions."
             exit 1
           fi
 
-          if ! main_sha="$(gh api "$api/git/ref/heads/main" | jq -er '.object.sha')"; then
-            echo '::error::Could not read the tip of main.'
-            exit 1
-          fi
-          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
-            echo '::error::The validated commit is no longer the tip of main. Start a new run from main.'
-            exit 1
-          fi
+          verify_main() {
+            if ! gh api "$api/git/ref/heads/main" \
+              | jq -e --arg sha "$GITHUB_SHA" '.object.sha == $sha' >/dev/null; then
+              echo '::error::Could not verify that the validated commit is still the tip of main.'
+              return 1
+            fi
+          }
 
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --generate-notes
+          verify_main
+          if [[ "$tag_matches" == 0 ]]; then
+            gh api --method POST "$api/git/refs" -f ref="$tag_ref" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          if ! gh api "$api/git/ref/tags/$TAG" \
+            | jq -e --arg ref "$tag_ref" --arg sha "$GITHUB_SHA" '
+              .ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null; then
+            echo "::error::Could not verify that $TAG points directly to the validated commit."
+            exit 1
+          fi
+          verify_main
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$GITHUB_SHA" --generate-notes
