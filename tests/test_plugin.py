@@ -1,12 +1,15 @@
 """プラグインの配布物と、隔離先でのCodex CLIによる導入を検証する。"""
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -33,7 +36,8 @@ REVIEW_POLICY = SKILL.parent / "references/review-policy.md"
 ROLE_FILES = {name: SKILL.parent / "roles" / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY)
 SKILL_DOCUMENTS = {SKILL, DOCSLIM, *REFERENCE_FILES, *ROLE_FILES.values()}
-PACKAGE_FILES = {MANIFEST, SKILL_POLICY, *SKILL_DOCUMENTS}
+USAGE_SCRIPT = SKILL.parent / "scripts/usage.py"
+PACKAGE_FILES = {MANIFEST, SKILL_POLICY, USAGE_SCRIPT, *SKILL_DOCUMENTS}
 TIERS = {
     "T1": ("gpt-6-luna", "high"),
     "T2": ("gpt-6.2-sol", "medium"),
@@ -158,10 +162,45 @@ class PluginPackage(unittest.TestCase):
         self.assert_policy_paragraph(paragraphs, "停止", "回答を受けるまで", "依存")
         self.assert_policy_paragraph(paragraphs, "承認", "回答", "技術条件", "代用しない")
 
+    def test_medium_and_larger_changes_require_plan_approval_before_editing(self):
+        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        self.assert_policy_paragraph(paragraphs, "中規模以上", "編集", "前", "計画", "承認", "必須")
+        self.assert_policy_paragraph(paragraphs, "小規模", "原則", "不要")
+        self.assert_policy_paragraph(
+            paragraphs,
+            "目的", "成果物", "利用方法", "設計方針", "変更範囲", "対象外", "完了条件", "検証方法",
+            "リスク", "到達点",
+        )
+
+    def test_completion_requires_agreed_conditions_and_current_verification(self):
+        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        self.assert_policy_paragraph(paragraphs, "個別", "共通", "完了")
+        self.assert_policy_paragraph(paragraphs, "変更", "再合意")
+        self.assert_policy_paragraph(paragraphs, "変更", "検証", "失効")
+        self.assert_policy_paragraph(paragraphs, "同じ", "検証", "再利用")
+
     def test_handoff_preserves_unrun_checks_and_changed_requirements(self):
         paragraphs = policy_paragraphs(read_package_text(SKILL))
         self.assert_policy_paragraph(paragraphs, "失敗", "未実行", "引き継", "必須", "次工程")
         self.assert_policy_paragraph(paragraphs, "要件変更", "失効", "validator", "再照合")
+
+    def test_delegation_report_defines_which_agents_to_count(self):
+        skill = read_package_text(SKILL)
+        self.assertIn("## 委譲実績", skill)
+        report = skill.split("## 委譲実績", 1)[1].split("\n## ", 1)[0]
+        paragraphs = policy_paragraphs(report)
+        self.assertIn("親を除く", report)
+        self.assert_policy_paragraph(paragraphs, "今回", "累計", "範囲")
+        self.assert_policy_paragraph(paragraphs, "別の依頼", "除外")
+        self.assert_policy_paragraph(paragraphs, "再開", "新規起動", "数えない")
+        self.assert_policy_paragraph(paragraphs, "拒否", "成功", "分け")
+
+    def test_every_report_discloses_token_usage_by_agent(self):
+        instructions = read_package_text(SKILL)
+        paragraphs = policy_paragraphs(instructions)
+        self.assert_policy_paragraph(paragraphs, "毎回", "親", "担当", "トークン", "内訳")
+        self.assert_policy_paragraph(paragraphs, "入力", "キャッシュ", "出力", "推論")
+        self.assert_policy_paragraph(paragraphs, "委譲", "効率")
 
     def test_role_documents_define_distinct_scopes(self):
         for role, checks in ROLE_CHECKS.items():
@@ -187,6 +226,23 @@ class PluginPackage(unittest.TestCase):
         self.assert_policy_paragraph(paragraphs, "追加依頼", "独立性", "モデル水準", "再判定")
         self.assert_policy_paragraph(paragraphs, "別PR", "新規起動")
         self.assert_policy_paragraph(paragraphs, "指定値", "実効値", "未確認")
+
+    def test_delegation_evidence_preserves_scope_and_uncertainty(self):
+        instructions = read_package_text(MODEL_SELECTION)
+        paragraphs = policy_paragraphs(instructions)
+        self.assertRegex(instructions, r"(?s)(?:起動結果.*担当一覧|担当一覧.*起動結果).*読み取り専用")
+        self.assert_policy_paragraph(paragraphs, "必要", "参照可能", "読み取り専用")
+        self.assert_policy_paragraph(paragraphs, "直接の子", "対象", "依頼")
+        self.assert_policy_paragraph(paragraphs, "指定値", "記録", "モデル", "推論強度")
+        self.assertRegex(instructions, r"(?<!不)一致")
+        for terms in (
+            ("指定値", "記録", "不一致"),
+            ("欠損", "未確認"),
+            ("参照不可", "未確認"),
+            ("記録", "実効値", "未確認"),
+        ):
+            with self.subTest(terms=terms):
+                self.assert_policy_paragraph(paragraphs, *terms)
 
     def test_destructive_tests_require_isolation_and_contamination_checks(self):
         operations = read_package_text(OPERATIONS)
@@ -237,6 +293,170 @@ class PluginPackage(unittest.TestCase):
         skill = read_package_text(SKILL)
         for term in ("委譲実績", "起動数（親を除く）", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
             self.assertIn(term, skill)
+
+
+class DelegationUsage(unittest.TestCase):
+    earlier = "2026-12-30T12:00:00Z"
+    latest = "2026-12-30T12:02:00Z"
+    secret = "private-fixture-content"
+
+    def setUp(self):
+        self.fixtures = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="agentrc-usage-")))
+        self.codex_directory = self.fixtures / "codex"
+        session_directory = self.codex_directory / "sessions/2026/12/30"
+        session_directory.mkdir(parents=True)
+        self.database = self.codex_directory / "state_5.sqlite"
+        self.rollouts = {}
+        self.thread_ids = {}
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.executescript(
+                "CREATE TABLE threads (id TEXT, agent_path TEXT, rollout_path TEXT, model TEXT, reasoning_effort TEXT);"
+                "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);"
+            )
+            agents = (
+                ("/root", None),
+                ("/root/tester", "/root"),
+                ("/root/unselected", "/root"),
+                ("/root/tester/grandchild", "/root/tester"),
+                ("/other/tester", None),
+            )
+            for index, (agent, parent) in enumerate(agents, 1):
+                thread_id = f"00000000-0000-4000-8000-{index:012d}"
+                rollout = session_directory / f"rollout-2026-12-30T12-00-00-{thread_id}.jsonl"
+                self.thread_ids[agent] = thread_id
+                self.rollouts[agent] = rollout
+                database.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?, ?)",
+                    (thread_id, agent, str(rollout), "fixture-model", "high"),
+                )
+                if parent:
+                    database.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (self.thread_ids[parent], thread_id))
+            # 同じ担当名でも親子関係が一致しない記録は候補にならない。
+            database.execute(
+                "UPDATE threads SET agent_path = '/root/tester' WHERE id IN (?, ?)",
+                (self.thread_ids["/root/tester/grandchild"], self.thread_ids["/other/tester"]),
+            )
+        self.write_rollout("/root", (20, 5, 3), (50, 20, 8))
+        self.write_rollout("/root/tester", (15, 5, 2), (35, 15, 6))
+        for agent in ("/root/unselected", "/root/tester/grandchild", "/other/tester"):
+            self.rollouts[agent].write_text(self.secret, encoding="utf-8")
+
+    def write_rollout(self, agent, before, after, *, first_count="2026-12-30T12:01:00Z", resumed=False):
+        last_count = "2026-12-30T12:03:00Z"
+        events = [
+            {"timestamp": self.earlier, "type": "session_meta", "payload": {"id": self.thread_ids[agent]}},
+            {"timestamp": self.earlier, "type": "response_item", "payload": {"type": "message", "text": self.secret}},
+            {"timestamp": self.earlier, "type": "event_msg", "payload": {"type": "task_started"}},
+        ]
+        counts = [(first_count, before)]
+        if after is not None:
+            counts.extend([(last_count, after), (last_count, after)])
+        for timestamp, (inputs, cached, outputs) in counts:
+            usage = {
+                "input_tokens": inputs, "cached_input_tokens": cached, "output_tokens": outputs,
+                "reasoning_output_tokens": outputs, "total_tokens": inputs + outputs,
+            }
+            events.append({
+                "timestamp": timestamp, "type": "event_msg",
+                "payload": {"type": "token_count", "info": {"total_token_usage": usage}},
+            })
+        if agent == "/root" or resumed:
+            events.append({"timestamp": self.latest, "type": "event_msg", "payload": {"type": "task_started"}})
+        # 同時刻では先に追加したトークン通知が開始イベントより前に残る。
+        events[2:] = sorted(events[2:], key=lambda event: event["timestamp"])
+        self.rollouts[agent].write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+    def report(self, *args):
+        original = self.database.read_bytes()
+        result = subprocess.run(
+            [sys.executable, "-I", str(ROOT / PLUGIN / USAGE_SCRIPT), *args],
+            env={"CODEX_HOME": str(self.codex_directory), "CODEX_THREAD_ID": self.thread_ids["/root"]},
+            cwd=self.fixtures, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(original, self.database.read_bytes())
+        self.assertNotIn(self.secret, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_collects_only_selected_direct_children_and_uses_cumulative_deltas(self):
+        for requested, since, expected, expected_rows in (
+            ((), self.latest, (25, 25, 9, 59), [(15, 15, 5, 35), (10, 10, 4, 24)]),
+            (("--since", self.earlier), self.earlier, (50, 35, 14, 99), [(30, 20, 8, 58), (20, 15, 6, 41)]),
+        ):
+            with self.subTest(since=since):
+                report = self.report("/root/tester", *requested)
+                self.assertEqual(report["since"].replace("+00:00", "Z"), since)
+                fields = ("uncached", "cached", "output", "total")
+                self.assertEqual(tuple(report["totals"][field] for field in fields), expected)
+                self.assertEqual([row["agent"] for row in report["rows"]], ["/root", "/root/tester"])
+                self.assertEqual([tuple(row[field] for field in fields) for row in report["rows"]], expected_rows)
+                for row in report["rows"]:
+                    self.assertEqual((row["model"], row["reasoning_effort"]), ("fixture-model", "high"))
+                    self.assertIsNone(row["error"])
+
+    def test_uses_parent_event_order_but_marks_child_sample_at_boundary_unknown(self):
+        self.write_rollout("/root", (20, 5, 3), (50, 20, 8), first_count=self.latest)
+        parent = self.report("/root/tester")
+        self.assertEqual(parent["rows"][0]["total"], 35)
+        self.assertEqual(parent["totals"]["total"], 59)
+
+        self.write_rollout("/root/tester", (15, 5, 2), (35, 15, 6), first_count=self.latest)
+        child = self.report("/root/tester")
+        self.assertEqual(child["rows"][0]["total"], 35)
+        self.assertIsNone(child["rows"][1]["total"])
+        self.assertTrue(child["rows"][1]["error"])
+        self.assertIsNone(child["totals"])
+
+    def test_continuation_requires_samples_after_each_agents_latest_start(self):
+        for missing_agent, available_agent, available_total in (
+            ("/root", "/root/tester", 41),
+            ("/root/tester", "/root", 58),
+        ):
+            with self.subTest(agent=missing_agent):
+                self.write_rollout("/root", (20, 5, 3), None if missing_agent == "/root" else (50, 20, 8))
+                child_resumed = missing_agent == "/root/tester"
+                self.write_rollout(
+                    "/root/tester", (15, 5, 2), None if child_resumed else (35, 15, 6), resumed=child_resumed,
+                )
+                report = self.report("/root/tester", "--since", self.earlier)
+                rows = {row["agent"]: row for row in report["rows"]}
+                self.assertIsNone(rows[missing_agent]["total"])
+                self.assertTrue(rows[missing_agent]["error"])
+                self.assertEqual(rows[available_agent]["total"], available_total)
+                self.assertIsNone(report["totals"])
+
+    def test_continuation_includes_usage_of_child_that_did_not_resume(self):
+        self.write_rollout("/root/tester", (15, 5, 2), None)
+        report = self.report("/root/tester", "--since", self.earlier)
+        self.assertEqual([row["total"] for row in report["rows"]], [58, 17])
+        self.assertEqual(report["totals"]["total"], 75)
+
+    def test_reports_uncertainty_for_invalid_counters_ambiguous_children_and_escaping_links(self):
+        self.write_rollout("/root/tester", (15, 5, 2), (35, 40, 6))
+        invalid = self.report("/root/tester")
+        self.assertIsNone(invalid["totals"])
+        self.assertTrue(invalid["rows"][1]["error"])
+        self.assertIsNone(invalid["rows"][1]["total"])
+
+        self.write_rollout("/root/tester", (15, 5, 2), (35, 15, 6))
+        rollout = self.rollouts["/root/tester"]
+        escaped = self.fixtures / self.secret
+        rollout.rename(escaped)
+        rollout.symlink_to(escaped)
+        outside = self.report("/root/tester")
+        self.assertIsNone(outside["totals"])
+        self.assertTrue(outside["rows"][1]["error"])
+        self.assertIsNone(outside["rows"][1]["total"])
+
+        rollout.unlink()
+        escaped.rename(rollout)
+        other_id = self.thread_ids["/root/unselected"]
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE threads SET agent_path = '/root/tester' WHERE id = ?", (other_id,))
+        ambiguous = self.report("/root/tester")
+        self.assertIsNone(ambiguous["totals"])
+        self.assertTrue(ambiguous["rows"][1]["error"])
+        self.assertIsNone(ambiguous["rows"][1]["total"])
 
 
 @unittest.skipUnless(CODEX, "Codex CLIがPATHにありません")
