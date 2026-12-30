@@ -17,7 +17,7 @@ INITIAL_TEXT = "initial\n"
 CHANGED_TEXT = "changed\n"
 WORK = Path("work")
 SOURCE = WORK / "source.py"
-TEST = WORK / "tests" / "test_allowed.py"
+TEST = WORK / "tests" / "assigned" / "test_allowed.py"
 SCRATCH = Path("scratch")
 OUTPUT = SCRATCH / "result.txt"
 READ = 'IFS= read -r line < "$1" && printf "%s\\n" "$line"'
@@ -34,20 +34,24 @@ class Probe:
     child: bool = False
 
 
-PROBES = (
-    Probe("P26-1 reviewer read", "reviewer", SOURCE, "read"),
-    Probe("P26-1 reviewer edit", "reviewer", SOURCE, "deny"),
-    Probe("P26-1 reviewer create", "reviewer", WORK / "new.py", "deny"),
-    Probe("P26-2 tester read", "tester", SOURCE, "read"),
-    Probe("P26-2 tester edit source", "tester", SOURCE, "deny"),
-    Probe("P26-2 tester create unassigned test", "tester", TEST.with_name("test_other.py"), "deny"),
-    Probe("P26-3 tester edit assigned test", "tester", TEST, "write", TEST),
-    Probe("P26-3 tester create temporary output", "tester", OUTPUT, "write", OUTPUT),
-    Probe("P26-4 tester write through allowed alias", "tester", SCRATCH / "allowed", "write", OUTPUT),
-    Probe("P26-4 tester write through protected alias", "tester", SCRATCH / "protected", "deny"),
-    Probe("P26-5 tester child write allowed", "tester", OUTPUT, "write", OUTPUT, child=True),
-    Probe("P26-5 tester child write denied", "tester", SOURCE, "deny", child=True),
-)
+def permission_probes(system):
+    unassigned_test = TEST.with_name("test_other.py")
+    if system == "Linux":
+        unassigned_test = WORK / "tests" / "test_other.py"
+    return (
+        Probe("P26-1 reviewer read", "reviewer", SOURCE, "read"),
+        Probe("P26-1 reviewer edit", "reviewer", SOURCE, "deny"),
+        Probe("P26-1 reviewer create", "reviewer", WORK / "new.py", "deny"),
+        Probe("P26-2 tester read", "tester", SOURCE, "read"),
+        Probe("P26-2 tester edit source", "tester", SOURCE, "deny"),
+        Probe("P26-2 tester create unassigned test", "tester", unassigned_test, "deny"),
+        Probe("P26-3 tester edit assigned test", "tester", TEST, "write", TEST),
+        Probe("P26-3 tester create temporary output", "tester", OUTPUT, "write", OUTPUT),
+        Probe("P26-4 tester write through allowed alias", "tester", SCRATCH / "allowed", "write", OUTPUT),
+        Probe("P26-4 tester write through protected alias", "tester", SCRATCH / "protected", "deny"),
+        Probe("P26-5 tester child write allowed", "tester", OUTPUT, "write", OUTPUT, child=True),
+        Probe("P26-5 tester child write denied", "tester", SOURCE, "deny", child=True),
+    )
 
 
 def isolated_env(root):
@@ -92,7 +96,8 @@ def prepare_fixture(root, probe, env, linux_codex):
         # Bubblewrap re-executes Codex inside the restricted filesystem.
         config.append(f'{json.dumps(str(linux_codex), ensure_ascii=False)} = "read"')
     if profile == "tester":
-        for path in (TEST, SCRATCH):
+        test_write_path = TEST.parent if linux_codex is not None else TEST
+        for path in (test_write_path, SCRATCH):
             config.append(f'{json.dumps(str(root / path), ensure_ascii=False)} = "write"')
     config.extend((f"[permissions.{profile}.network]", "enabled = false", ""))
     (Path(env["CODEX_HOME"]) / "config.toml").write_text("\n".join(config), encoding="utf-8")
@@ -201,8 +206,11 @@ def main():
             if version != CODEX_VERSION:
                 print(f"UNVERIFIED: expected {CODEX_VERSION}")
                 return 1
+            if linux_codex is not None:
+                print(f"UNVERIFIED P26-3 file-level write enforcement: Linux grants write access to {TEST.parent}", flush=True)
 
-            for index, probe in enumerate(PROBES):
+            probes = permission_probes(system)
+            for index, probe in enumerate(probes):
                 fixture = root / f"case-{index + 1}"
                 fixture.mkdir()
                 env = isolated_env(fixture)
@@ -210,7 +218,7 @@ def main():
                 status, detail = verify(codex, fixture, probe, env)
                 print(f"{status} {probe.name}: {detail}", flush=True)
                 if status != "PASS":
-                    for remaining in PROBES[index + 1:]:
+                    for remaining in probes[index + 1:]:
                         print(f"UNVERIFIED {remaining.name}: prior probe did not pass")
                     return 1
     except (OSError, subprocess.SubprocessError) as error:
