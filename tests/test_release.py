@@ -72,7 +72,7 @@ class ReleaseWorkflow(unittest.TestCase):
         if not cls.bash or not cls.jq:
             raise RuntimeError("Release workflow tests require bash and jq")
 
-    def run_job(self, name, responses, *, event="push", before=BEFORE):
+    def run_job(self, name, responses, *, event="push", before=BEFORE, after=AFTER):
         scripts = re.findall(
             r"(?m)^        run: \|\n((?:^          .*\n|^\n)+)", job(self.workflow, name)
         )
@@ -101,7 +101,7 @@ class ReleaseWorkflow(unittest.TestCase):
                     "GITHUB_REPOSITORY": REPOSITORY,
                     "GITHUB_REF": "refs/heads/main",
                     "GITHUB_EVENT_NAME": event,
-                    "GITHUB_SHA": AFTER,
+                    "GITHUB_SHA": after,
                     "GITHUB_OUTPUT": str(output),
                     "BEFORE_SHA": before,
                     "TAG": TAG,
@@ -139,21 +139,25 @@ class ReleaseWorkflow(unittest.TestCase):
         )
 
     def test_plan_proposes_only_a_new_version_or_a_manual_retry(self):
-        for event, previous, expected in (
-            ("push", "0.6.0", f"tag={TAG}\n"),
-            ("push", "0.7.0", ""),
-            ("workflow_dispatch", None, f"tag={TAG}\n"),
-        ):
-            with self.subTest(event=event, previous=previous):
-                responses = {CONTENTS + AFTER: [{"version": "0.7.0"}]}
-                if previous is not None:
-                    responses[CONTENTS + BEFORE] = [{"version": previous}]
-                result, output, calls = self.run_job("plan", responses, event=event)
-                self.assert_success(result)
-                self.assertEqual(output, expected)
-                self.assertCountEqual([operation for operation, _ in calls], responses.keys())
-                for _, arguments in calls:
-                    self.assertIn("Accept: application/vnd.github.raw+json", arguments)
+        for length in (40, 64):
+            after = "a" * length
+            for event, previous, expected in (
+                ("push", "0.6.0", f"tag={TAG}\n"),
+                ("push", "0.7.0", ""),
+                ("workflow_dispatch", None, f"tag={TAG}\n"),
+            ):
+                with self.subTest(length=length, event=event, previous=previous):
+                    responses = {CONTENTS + after: [{"version": "0.7.0"}]}
+                    before = ""
+                    if previous is not None:
+                        before = "b" * length
+                        responses[CONTENTS + before] = [{"version": previous}]
+                    result, output, calls = self.run_job("plan", responses, event=event, before=before, after=after)
+                    self.assert_success(result)
+                    self.assertEqual(output, expected)
+                    self.assertCountEqual([operation for operation, _ in calls], responses.keys())
+                    for _, arguments in calls:
+                        self.assertIn("Accept: application/vnd.github.raw+json", arguments)
 
     def test_plan_fails_closed(self):
         for previous, current in (
@@ -169,14 +173,27 @@ class ReleaseWorkflow(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
 
-    def test_plan_rejects_invalid_before_sha(self):
-        for before in ("", "0" * 40, "main"):
-            with self.subTest(before=before):
-                result, output, _ = self.run_job(
-                    "plan", {CONTENTS + AFTER: [{"version": "0.7.0"}]}, before=before
-                )
+    def test_plan_rejects_invalid_commit_ids_before_api_calls(self):
+        for before, after in (
+            ("", AFTER),
+            ("0" * 40, AFTER),
+            ("0" * 64, "a" * 64),
+            ("main", AFTER),
+            ("g" * 40, AFTER),
+            ("g" * 64, "a" * 64),
+            (BEFORE, "a" * 64),
+            ("b" * 64, AFTER),
+            (BEFORE, "0" * 40),
+            ("b" * 64, "0" * 64),
+            ("b" * 41, "a" * 41),
+            (BEFORE, "g" * 40),
+            ("b" * 64, "g" * 64),
+        ):
+            with self.subTest(before=before, after=after):
+                result, output, calls = self.run_job("plan", {}, before=before, after=after)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
+                self.assertEqual(calls, [])
 
     def publish(self, *, tags=(), releases=((), ()), main_heads=(AFTER, AFTER), event="push", **replies):
         responses = {
