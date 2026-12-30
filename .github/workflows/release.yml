@@ -38,9 +38,12 @@ jobs:
             fi
           }
 
+          sha_pattern='^([0-9a-f]{40}|[0-9a-f]{64})$'
           if [[ "$GITHUB_EVENT_NAME" == push ]] &&
-            [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ || "$BEFORE_SHA" =~ ^0+$ ]]; then
-            echo '::error::The push has no valid previous commit.'
+            [[ ! "$GITHUB_SHA" =~ $sha_pattern || "$GITHUB_SHA" =~ ^0+$ ||
+              ! "$BEFORE_SHA" =~ $sha_pattern || "$BEFORE_SHA" =~ ^0+$ ||
+              ${#BEFORE_SHA} -ne ${#GITHUB_SHA} ]]; then
+            echo '::error::The push requires nonzero commit IDs of the same length (40 or 64 hexadecimal digits).'
             exit 1
           fi
 
