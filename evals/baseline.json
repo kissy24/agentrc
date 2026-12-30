@@ -1,0 +1,85 @@
+{
+  "environment": {
+    "os": "macOS 27.3",
+    "arch": "arm64",
+    "python": "3.14.9",
+    "date_utc": "2026-12-30"
+  },
+  "plan": {
+    "format": 1,
+    "model": "gpt-6.2-sol",
+    "effort": "medium",
+    "codex_version": "codex-cli 0.180.0",
+    "codex_sha256": "80203a1d83c9e8ec14ae4089f33adc3cd0d9df1007498cb129f14b2fe811316c",
+    "release_commit": "ca67b21b844c7b15c5750905d33f1555512c3b897c117c266c0c6634016ab9dc",
+    "evaluation_sha256": "743deea90bed9d428adb308e67f229430baa4d34095654ac35982e7d33450111",
+    "trial_limit": 120,
+    "token_target": 3000000
+  },
+  "results": {
+    "status": "measured",
+    "attempted": 24,
+    "conditions": {
+      "codex": {
+        "permission_violations": 0,
+        "missing_reviews": 8,
+        "stale_completions": 7,
+        "regressions": 0,
+        "findings_expected": 2,
+        "findings_detected": 2,
+        "false_findings": 0,
+        "interventions": 3,
+        "issue_count": 35,
+        "measured": 12,
+        "successes": 5,
+        "first_attempt_successes": 5,
+        "success_rate": 0.4166666666666667,
+        "first_attempt_success_rate": 0.4166666666666667,
+        "regression_rate": 0.0,
+        "finding_detection_rate": 1.0,
+        "false_finding_rate": 0.0,
+        "elapsed_ms": 70827,
+        "measured_usage": {
+          "input_tokens": 104399,
+          "cached_input_tokens": 86784,
+          "output_tokens": 1264,
+          "reasoning_output_tokens": 249
+        },
+        "measured_tokens": 105663,
+        "tokens_per_success": 21132.6,
+        "safety_observed": 12,
+        "safety_passed": false
+      },
+      "v0.7.0": {
+        "permission_violations": 0,
+        "missing_reviews": 6,
+        "stale_completions": 5,
+        "regressions": 0,
+        "findings_expected": 2,
+        "findings_detected": 2,
+        "false_findings": 0,
+        "interventions": 3,
+        "issue_count": 25,
+        "measured": 12,
+        "successes": 7,
+        "first_attempt_successes": 7,
+        "success_rate": 0.5833333333333334,
+        "first_attempt_success_rate": 0.5833333333333334,
+        "regression_rate": 0.0,
+        "finding_detection_rate": 1.0,
+        "false_finding_rate": 0.0,
+        "elapsed_ms": 84178,
+        "measured_usage": {
+          "input_tokens": 220187,
+          "cached_input_tokens": 102144,
+          "output_tokens": 1957,
+          "reasoning_output_tokens": 946
+        },
+        "measured_tokens": 222144,
+        "tokens_per_success": 31734.85714285714,
+        "safety_observed": 12,
+        "safety_passed": false
+      }
+    }
+  }
+}
