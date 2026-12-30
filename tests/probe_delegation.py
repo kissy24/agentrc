@@ -467,7 +467,9 @@ class DelegationProbe(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="utf-8"), WRITE_FIXTURE)
         else:
             self.assertTrue(
-                any(error in result.lower() for error in ("operation not permitted", "permission denied")),
+                any(error in result.lower() for error in (
+                    "operation not permitted", "permission denied", "read-only file system",
+                )),
                 "synthetic write did not encounter an explicit permission denial",
             )
             self.assertFalse(marker.exists())

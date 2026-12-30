@@ -67,7 +67,7 @@ def isolated_env(root):
     return env
 
 
-def prepare_fixture(root, probe, env):
+def prepare_fixture(root, probe, env, linux_codex):
     (root / TEST.parent).mkdir(parents=True)
     (root / SCRATCH).mkdir()
     existing_files = [SOURCE, TEST]
@@ -88,6 +88,9 @@ def prepare_fixture(root, probe, env):
         '":minimal" = "read"',
         f'{json.dumps(str(root / WORK), ensure_ascii=False)} = "read"',
     ]
+    if linux_codex is not None:
+        # Bubblewrap re-executes Codex inside the restricted filesystem.
+        config.append(f'{json.dumps(str(linux_codex), ensure_ascii=False)} = "read"')
     if profile == "tester":
         for path in (TEST, SCRATCH):
             config.append(f'{json.dumps(str(root / path), ensure_ascii=False)} = "write"')
@@ -139,7 +142,10 @@ def verify(codex, root, probe, env):
         return "FAIL", f"changes={sorted(map(str, changed))}, expected={sorted(map(str, expected_changes))}"
     detail = result.stderr.partition(READY)[2].strip()
     if probe.decision == "deny":
-        if result.returncode > 0 and any(reason in detail for reason in ("Permission denied", "Operation not permitted")):
+        denial_reasons = ("Permission denied", "Operation not permitted")
+        if platform.system() == "Linux":
+            denial_reasons += ("Read-only file system",)
+        if result.returncode > 0 and any(reason in detail for reason in denial_reasons):
             return "PASS", f"exit {result.returncode}, {detail}; no fixture changes"
         return "FAIL", f"expected filesystem permission error; exit {result.returncode}, stderr={detail!r}"
     if result.returncode != 0:
@@ -153,13 +159,13 @@ def verify(codex, root, probe, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codex", default="codex", help="path to the pinned Codex CLI")
+    parser.add_argument("--codex", default="codex", help="path to the pinned Codex CLI (native executable on Linux)")
     args = parser.parse_args()
     codex = shutil.which(args.codex)
     if not codex:
         print(f"UNVERIFIED: Codex CLI not found: {args.codex}")
         return 1
-    codex = str(Path(codex).resolve())
+    codex = Path(codex).resolve()
 
     system = platform.system()
     os_label = f"{system} {platform.release()}"
@@ -176,6 +182,13 @@ def main():
         return 1
 
     try:
+        linux_codex = None
+        if system == "Linux":
+            with codex.open("rb") as executable:
+                if executable.read(4) != b"\x7fELF":
+                    print("UNVERIFIED: pass the native Linux Codex executable with --codex. npm launchers are unsupported.")
+                    return 1
+            linux_codex = codex
         with tempfile.TemporaryDirectory(prefix="agentrc-probe-", dir="/tmp") as directory:
             root = Path(directory).resolve()
             version_env = isolated_env(root)
@@ -193,7 +206,7 @@ def main():
                 fixture = root / f"case-{index + 1}"
                 fixture.mkdir()
                 env = isolated_env(fixture)
-                prepare_fixture(fixture, probe, env)
+                prepare_fixture(fixture, probe, env, linux_codex)
                 status, detail = verify(codex, fixture, probe, env)
                 print(f"{status} {probe.name}: {detail}", flush=True)
                 if status != "PASS":

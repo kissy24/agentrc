@@ -84,7 +84,11 @@ jobs:
           "$codex_bin/codex" --version
           export PATH="$codex_bin:$PATH"
           "$TEST_PYTHON" -I tests/test_plugin.py
-          "$TEST_PYTHON" -I tests/probe_permissions.py
+          permission_cli="$codex_bin/codex"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            permission_cli="$codex_dir/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+          fi
+          "$TEST_PYTHON" -I tests/probe_permissions.py --codex "$permission_cli"
           "$TEST_PYTHON" -I tests/probe_delegation.py
 
       - name: Test release workflow offline
