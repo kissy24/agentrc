@@ -85,6 +85,10 @@ jobs:
           export PATH="$codex_bin:$PATH"
           "$TEST_PYTHON" -I tests/test_plugin.py
 
+      - name: Test release workflow offline
+        if: runner.os == 'Linux'
+        run: /usr/bin/python3 -I tests/test_release.py
+
       - name: Run repository checks
         if: runner.os == 'Linux'
         run: pre-commit run --all-files
