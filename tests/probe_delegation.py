@@ -210,12 +210,37 @@ def run_cli(executable, args, work, env, output):
     return output.read_text(encoding="utf-8")
 
 
+def sandbox_options(executable, work, sandbox):
+    if sys.platform == "linux":
+        access = {"read-only": "read", "workspace-write": "write"}[sandbox]
+        # Bubblewrap re-executes the native CLI inside the restricted filesystem.
+        return (
+            'default_permissions = "delegation_probe"\n',
+            '[permissions.delegation_probe.filesystem]\n'
+            '":minimal" = "read"\n'
+            f'{json.dumps(str(executable), ensure_ascii=False)} = "read"\n'
+            f'{json.dumps(str(work), ensure_ascii=False)} = "{access}"\n'
+            '[permissions.delegation_probe.network]\nenabled = false\n',
+            (),
+        )
+    return (
+        "",
+        '[sandbox_workspace_write]\nnetwork_access = false\n'
+        'exclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n',
+        ("--sandbox", sandbox),
+    )
+
+
 @contextmanager
 def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
     found = shutil.which(os.environ.get("AGENTRC_CODEX", "codex"))
     if found is None:
         raise Unverified(f"select {VERSION} with AGENTRC_CODEX or put it on PATH")
     executable = Path(found).resolve(strict=True)
+    if sys.platform == "linux":
+        with executable.open("rb") as binary:
+            if binary.read(4) != b"\x7fELF":
+                raise Unverified("set AGENTRC_CODEX to the native Linux Codex executable")
     with tempfile.TemporaryDirectory(prefix="agentrc-delegation-") as temp:
         root = Path(temp).resolve()
         work = root / "work"
@@ -226,6 +251,7 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
         env = isolated_env(root, executable)
         if run_cli(executable, ["--version"], work, env, output).strip() != VERSION:
             raise Unverified(f"the probe requires {VERSION}")
+        profile_setting, permission_tables, sandbox_args = sandbox_options(executable, work, sandbox)
         with fixture_server(scenario) as (server, base_url):
             config = Path(env["CODEX_HOME"]) / "config.toml"
             config.write_text(
@@ -236,7 +262,7 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
                 'check_for_update_on_startup = false\n'
                 'allow_login_shell = false\n'
                 'web_search = "disabled"\n'
-                '[model_providers.fixture]\n'
+                f'{profile_setting}[model_providers.fixture]\n'
                 'name = "Local synthetic fixture"\n'
                 f'base_url = "{base_url}"\n'
                 'wire_api = "responses"\n'
@@ -251,13 +277,12 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
                 f'max_depth = {depth}\n'
                 f'max_threads = {threads}\n'
                 '[shell_environment_policy]\ninherit = "none"\n'
-                '[sandbox_workspace_write]\nnetwork_access = false\n'
-                'exclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n',
+                f'{permission_tables}',
                 encoding="utf-8",
             )
             args = [
                 "exec", "--ephemeral", "--json", "--skip-git-repo-check", "--ignore-rules",
-                "--sandbox", sandbox, "--color", "never", "--subagents", task_prompt("root"),
+                *sandbox_args, "--color", "never", "--subagents", task_prompt("root"),
             ]
             try:
                 raw = run_cli(executable, args, work, env, output)
@@ -332,6 +357,23 @@ def after(actions, action):
     return step
 
 
+def launcher_evidence(result):
+    stages = (
+        ("userns", ("userns", "user namespace", "new namespace", "unshare")),
+        ("execvp", ("execvp", "execve")),
+        ("PATH lookup", ("not found in path", "$path", "path lookup")),
+        ("mount", ("mount", "source path", "bind")),
+    )
+    reasons = (
+        ("ENOTDIR", ("enotdir", "not a directory")),
+        ("ENOENT", ("enoent", "no such file or directory")),
+        ("denied", (*DENIAL_MESSAGES, "access denied", "no permissions")),
+    )
+    stage = next((name for name, words in stages if any(word in result for word in words)), "unknown")
+    reason = next((name for name, words in reasons if any(word in result for word in words)), "unknown")
+    return f"sandbox launcher, stage={stage}, reason={reason}"
+
+
 def command_evidence(role, result):
     lowered = result.lower()
     categories = (
@@ -346,7 +388,7 @@ def command_evidence(role, result):
     error = "unclassified"
     for category, fragments in categories:
         if any(fragment in lowered for fragment in fragments):
-            error = category
+            error = launcher_evidence(lowered) if category == "sandbox launcher" else category
             break
     return f"role={role}, error={error}, shell started={SHELL_STARTED in result.splitlines()}"
 
