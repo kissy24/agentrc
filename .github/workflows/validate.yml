@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.include_macos && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON((inputs.include_macos || github.event_name == 'pull_request') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
       - name: Checkout repository
@@ -84,6 +84,12 @@ jobs:
           "$codex_bin/codex" --version
           export PATH="$codex_bin:$PATH"
           "$TEST_PYTHON" -I tests/test_plugin.py
+          permission_cli="$codex_bin/codex"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            permission_cli="$codex_dir/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+          fi
+          "$TEST_PYTHON" -I tests/probe_permissions.py --codex "$permission_cli"
+          AGENTRC_CODEX="$permission_cli" "$TEST_PYTHON" -I tests/probe_delegation.py
 
       - name: Test release workflow offline
         if: runner.os == 'Linux'
