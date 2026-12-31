@@ -1,0 +1,37 @@
+[limits]
+max_active = 3
+max_depth = 1
+
+[roles.analyst]
+tier = "T1"
+tiers = ["T1", "T3", "T4"]
+escalation_tiers = ["T5"]
+permissions = ["read"]
+
+[roles.validator]
+tier = "T3"
+tiers = ["T3", "T4"]
+escalation_tiers = ["T5"]
+permissions = ["read"]
+
+[roles.implementer]
+tier = "T2"
+tiers = ["T1", "T2", "T3"]
+escalation_tiers = ["T4", "T5"]
+permissions = ["read", "write"]
+
+[roles.tester]
+tier = "T2"
+tiers = ["T1", "T2", "T3"]
+escalation_tiers = ["T4", "T5"]
+permissions = ["read", "write"]
+
+[roles.reviewer]
+tier = "R2"
+tiers = ["R1", "R2", "R3", "R4"]
+permissions = ["read"]
+
+[roles.security-reviewer]
+tier = "S1"
+tiers = ["S1", "S2"]
+permissions = ["read"]

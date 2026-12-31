@@ -31,6 +31,8 @@ ROLE_CHECKS = {
     "security-reviewer": ("信頼境界", "復旧", "残存リスク"),
 }
 MODEL_SELECTION = Path("config/model-selection.md")
+MODELS = Path("config/models.toml")
+POLICY = Path("config/policy.toml")
 OPERATIONS = Path("harness/operations.md")
 REVIEW_POLICY = Path("harness/review-policy.md")
 METHODS = SKILL.parent / "methods.md"
@@ -38,19 +40,12 @@ ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, METHODS)
 SKILL_DOCUMENTS = {SKILL, DOCSLIM, *REFERENCE_FILES, *ROLE_FILES.values()}
 USAGE_SCRIPT = Path("harness/usage.py")
-PACKAGE_FILES = {MANIFEST, SKILL_POLICY, USAGE_SCRIPT, *SKILL_DOCUMENTS}
+POLICY_SCRIPT = Path("harness/policy.py")
+PACKAGE_FILES = {MANIFEST, SKILL_POLICY, MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT, *SKILL_DOCUMENTS}
 TIERS = {
-    "T1": ("gpt-6-luna", "high"),
-    "T2": ("gpt-6.2-sol", "medium"),
-    "T3": ("gpt-6.2-sol", "high"),
-    "T4": ("gpt-6.3-astra", "medium"),
-    "T5": ("gpt-6.3-astra", "high"),
-    "R1": ("gpt-6.2-sol", "medium"),
-    "R2": ("gpt-6.2-sol", "high"),
-    "R3": ("gpt-6.3-astra", "medium"),
-    "R4": ("gpt-6.3-astra", "high"),
-    "S1": ("gpt-6.3-astra", "medium"),
-    "S2": ("gpt-6.3-astra", "high"),
+    "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
+    "R1": "medium", "R2": "high", "R3": "medium", "R4": "high",
+    "S1": "medium", "S2": "high",
 }
 PLUGIN_ID = "agentrc@agentrc"
 CODEX = shutil.which("codex")
@@ -227,14 +222,25 @@ class PluginPackage(unittest.TestCase):
                 self.assert_policy_paragraph(paragraphs, *terms)
 
     def test_model_and_review_tiers(self):
-        rows = {}
-        for line in read_package_text(MODEL_SELECTION).splitlines():
-            match = re.match(r"\|\s*([TRS]\d+)\s*\|\s*`?([^|`\s]+)`?\s*\|\s*`?([^|`\s]+)`?\s*\|", line)
-            if match:
-                tier, model, effort = match.groups()
-                self.assertNotIn(tier, rows)
-                rows[tier] = (model, effort)
-        self.assertEqual(rows, TIERS)
+        models = tomllib.loads(read_package_text(MODELS))
+        self.assertEqual(set(models), {"tiers"})
+        tiers = models["tiers"]
+        self.assertEqual({name: entry["reasoning_effort"] for name, entry in tiers.items()}, TIERS)
+        policy = tomllib.loads(read_package_text(POLICY))
+        self.assertEqual(set(policy["roles"]), set(ROLE_CHECKS))
+        documents = (read_package_text(MODEL_SELECTION), read_package_text(POLICY))
+        for model in {entry["model"] for entry in tiers.values()}:
+            with self.subTest(model=model):
+                self.assertTrue(model.strip())
+                for document in documents:
+                    self.assertNotIn(model, document)
+
+    def test_bundled_policy_has_a_manual_path_when_python_is_unavailable(self):
+        paragraphs = policy_paragraphs(read_package_text(MODEL_SELECTION))
+        self.assert_policy_paragraph(
+            paragraphs, "Python3.11以上を利用できない場合", "外部設定", "に限り", "同梱",
+            "models.toml", "policy.toml", "直接", "上限", "停止",
+        )
 
     def test_follow_up_requires_rechecking_independence_and_model_level(self):
         paragraphs = policy_paragraphs(read_package_text(MODEL_SELECTION))
@@ -282,8 +288,14 @@ class PluginPackage(unittest.TestCase):
 
     def test_delegation_and_independent_review_rules(self):
         skill = read_package_text(SKILL)
-        for required in ("汎用", "受け入れ条件", "再委譲", "最大3件"):
+        for required in ("汎用", "受け入れ条件", "再委譲"):
             self.assertIn(required, skill)
+        limits = tomllib.loads(read_package_text(POLICY))["limits"]
+        self.assertEqual(limits["max_active"], 3)
+        selection = os.path.relpath(MODEL_SELECTION, SKILL.parent)
+        self.assert_policy_paragraph(
+            policy_paragraphs(skill), "起動", f"]({selection}#設定の解決)", "実効上限を守り",
+        )
         self.assertRegex(skill, r"本文[^。\n]*起動[^。\n]*")
         no_history = r"""fork_turns\s*[:=]\s*["']none["']"""
         self.assertRegex(skill, no_history)
@@ -308,6 +320,230 @@ class PluginPackage(unittest.TestCase):
         skill = read_package_text(SKILL)
         for term in ("委譲実績", "起動数（親を除く）", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
             self.assertIn(term, skill)
+
+
+class DelegationPolicy(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="agentrc-policy-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.bundle = self.root / "bundle"
+        self.home = self.root / "home"
+        self.work = self.root / "work"
+        self.home.mkdir()
+        self.work.mkdir()
+        self.env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
+            "TMPDIR": str(self.root),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
+        }
+        for relative in (MODELS, POLICY, POLICY_SCRIPT):
+            destination = self.bundle / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / PLUGIN / relative, destination)
+        self.tiers = tomllib.loads((self.bundle / MODELS).read_text(encoding="utf-8"))["tiers"]
+        self.user = self.home / "user policy.toml"
+        self.project = self.work / "policy.toml"
+
+    def selection(self, *args, role="implementer", available=()):
+        command = [sys.executable, "-I", str(self.bundle / POLICY_SCRIPT), "--role", role, *args]
+        for tier in available:
+            entry = self.tiers[tier]
+            command.extend(("--available", entry["model"], entry["reasoning_effort"]))
+        return subprocess.run(
+            command, cwd=self.work, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+
+    def assert_selection(self, result, tier, *, source="bundled", fallback=None):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        entry = self.tiers[fallback or tier]
+        self.assertEqual(report["source"], source)
+        self.assertEqual(report["tier"], tier)
+        self.assertEqual(report["selected_tier"], fallback or tier)
+        self.assertEqual(report["model"], entry["model"])
+        self.assertEqual(report["reasoning_effort"], entry["reasoning_effort"])
+        self.assertEqual(report["reason"], "equivalent_fallback" if fallback else "available")
+        return report
+
+    def assert_stopped(self, result, category):
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.strip(), f"policy: {category}")
+
+    def test_role_defaults_are_selected_with_confirmed_availability(self):
+        for role, tier in {
+            "analyst": "T1", "validator": "T3", "implementer": "T2", "tester": "T2",
+            "reviewer": "R2", "security-reviewer": "S1",
+        }.items():
+            with self.subTest(role=role):
+                report = self.assert_selection(self.selection(role=role, available=(tier,)), tier)
+                self.assertEqual(report["role"], role)
+
+    def test_explicit_trusted_project_user_and_bundle_precedence(self):
+        self.user.write_text('[roles.implementer]\ntier = "T1"\n', encoding="utf-8")
+        self.project.write_text('[roles.implementer]\ntier = "T3"\n', encoding="utf-8")
+        user = ("--user-config", str(self.user))
+        project = ("--trusted-project-config", str(self.project))
+        available = ("T1", "T2", "T3")
+        for args, tier, source in (
+            ((), "T2", "bundled"), (user, "T1", "user"), (project, "T3", "trusted_project"),
+            (user + project, "T3", "trusted_project"),
+            (user + project + ("--tier", "T2"), "T2", "explicit"),
+        ):
+            with self.subTest(args=args):
+                self.assert_selection(self.selection(*args, available=available), tier, source=source)
+        self.project.write_text("[broken\n", encoding="utf-8")
+        self.assert_selection(self.selection(*user, available=available), "T1", source="user")
+        self.assert_stopped(
+            self.selection(*user, *project, "--tier", "T2", available=available), "invalid_configuration",
+        )
+
+    def test_upper_bounds_apply_to_every_source(self):
+        boundary = self.assert_selection(self.selection(
+            "--tier", "T3", "--max-active", "3", "--max-depth", "1", "--permission", "read",
+            available=("T3",),
+        ), "T3", source="explicit")
+        self.assertEqual(boundary["limits"], {"max_active": 3, "max_depth": 1})
+        self.assertEqual(boundary["permissions"], ["read"])
+        clamped = self.assert_selection(self.selection(
+            "--max-active", "4", "--max-depth", "2", available=("T2",),
+        ), "T2")
+        self.assertEqual(clamped["limits"], boundary["limits"])
+        self.assert_stopped(self.selection("--tier", "R1", available=("T2", "R1")), "invalid_arguments")
+        for path, option in ((self.user, "--user-config"), (self.project, "--trusted-project-config")):
+            with self.subTest(option=option):
+                path.write_text('[roles.implementer]\ntier = "T4"\n', encoding="utf-8")
+                self.assert_stopped(self.selection(option, str(path), available=("T2", "T4")), "invalid_configuration")
+                path.write_text("[limits]\nmax_active = 4\nmax_depth = 2\n", encoding="utf-8")
+                report = self.assert_selection(self.selection(option, str(path), available=("T2",)), "T2")
+                self.assertEqual(report["limits"], boundary["limits"])
+        self.user.write_text('permissions = ["read"]\n[limits]\nmax_active = 1\n', encoding="utf-8")
+        self.project.write_text('permissions = ["read", "write"]\n[limits]\nmax_active = 2\n', encoding="utf-8")
+        report = self.assert_selection(self.selection(
+            "--user-config", str(self.user), "--trusted-project-config", str(self.project),
+            "--max-active", "3", "--permission", "read", "--permission", "write", available=("T2",),
+        ), "T2")
+        self.assertEqual(report["limits"], {"max_active": 1, "max_depth": 1})
+        self.assertEqual(report["permissions"], ["read"])
+        self.assert_stopped(
+            self.selection("--permission", "write", role="reviewer", available=("R2",)), "delegation_unavailable",
+        )
+
+    def test_missing_or_invalid_policy_stops_without_lower_precedence_fallback(self):
+        selected = ("T2", "T3")
+        for contents in (
+            '[roles.implementer]\ntier = "T0"\n',
+            "[roles.implementer]\ntier = true\n",
+            '[roles.implementer]\ntier = "T2"\nreasoning_effort = "high"\n',
+            "[limits]\nmax_active = true\n",
+            "[limits]\nmax_depth = -1\n",
+            'permissions = ["fixture-unsupported-action"]\n',
+        ):
+            with self.subTest(contents=contents):
+                self.user.write_text(contents, encoding="utf-8")
+                self.assert_stopped(
+                    self.selection("--user-config", str(self.user), available=selected), "invalid_configuration",
+                )
+        self.assert_stopped(self.selection(role="fixture-unknown-role", available=selected), "invalid_arguments")
+        self.assert_stopped(self.selection("--max-depth", "0", available=selected), "delegation_unavailable")
+        self.assert_stopped(self.selection("--no-permissions", available=selected), "delegation_unavailable")
+        self.assert_stopped(self.selection(
+            "--user-config", str(self.home / "missing.toml"), available=selected,
+        ), "configuration_unavailable")
+        for relative in (MODELS, POLICY):
+            with self.subTest(relative=relative):
+                original = self.bundle / relative
+                backup = original.with_suffix(".backup")
+                original.rename(backup)
+                try:
+                    self.assert_stopped(self.selection(available=selected), "configuration_unavailable")
+                finally:
+                    backup.rename(original)
+
+    def test_rejects_duplicate_single_value_options(self):
+        for path in (self.user, self.project):
+            path.write_text('[roles.implementer]\ntier = "T2"\n', encoding="utf-8")
+        cases = (
+            ("--role", "tester"),
+            ("--tier", "T1", "--tier", "T2"),
+            ("--user-config", str(self.user), "--user-config", str(self.project)),
+            ("--trusted-project-config", str(self.project), "--trusted-project-config", str(self.user)),
+            ("--max-active", "1", "--max-active", "3"),
+            ("--max-active", "3", "--max-active", "1"),
+            ("--max-depth", "0", "--max-depth", "1"),
+            ("--max-depth", "1", "--max-depth", "0"),
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                self.assert_stopped(self.selection(*args, available=("T1", "T2")), "invalid_arguments")
+
+    def test_unavailable_requires_confirmed_equivalent_fallback(self):
+        self.assert_stopped(self.selection(), "invalid_arguments")
+        self.assert_selection(self.selection(available=("T3",)), "T2", fallback="T3")
+        self.assert_stopped(self.selection(available=("T1", "T4")), "model_unavailable")
+        exact = self.assert_selection(
+            self.selection("--tier", "S2", role="security-reviewer", available=("S1", "S2")), "S2", source="explicit",
+        )
+        self.assertEqual(exact["role"], "security-reviewer")
+        self.assert_stopped(
+            self.selection("--tier", "S2", role="security-reviewer", available=("S1",)), "model_unavailable",
+        )
+
+    def test_escalation_only_tier_requires_an_explicit_request(self):
+        self.assert_selection(
+            self.selection("--tier", "T4", role="analyst", available=("T4", "T5")), "T4", source="explicit",
+        )
+        self.assert_stopped(
+            self.selection("--tier", "T4", role="analyst", available=("T5",)), "model_unavailable",
+        )
+        self.assert_selection(
+            self.selection("--tier", "T5", role="analyst", available=("T5",)), "T5", source="explicit",
+        )
+
+    def test_equivalent_fallback_cannot_exceed_the_role_upper_bound(self):
+        self.assert_selection(self.selection(role="security-reviewer", available=("S2",)), "S1", fallback="S2")
+        path = self.bundle / POLICY
+        restricted = '[roles.security-reviewer]\ntier = "S1"\ntiers = ["S1"]\npermissions = ["read"]\n\n'
+        policy, count = re.subn(
+            r"(?ms)^\[roles\.security-reviewer\]\n.*?(?=^\[|\Z)",
+            restricted, path.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(count, 1)
+        path.write_text(policy, encoding="utf-8")
+        self.assert_selection(self.selection(role="security-reviewer", available=("S1",)), "S1")
+        self.assert_stopped(self.selection(role="security-reviewer", available=("S2",)), "model_unavailable")
+
+    def test_trusted_project_path_must_be_canonical_regular_and_bounded(self):
+        self.project.write_text('[roles.implementer]\ntier = "T3"\n', encoding="utf-8")
+        link = self.work / "linked.toml"
+        link.symlink_to(self.project)
+        linked_parent = self.root / "linked directory"
+        linked_parent.symlink_to(self.work, target_is_directory=True)
+        pipe = self.work / "policy.fifo"
+        os.mkfifo(pipe)
+        oversized = self.work / "large.toml"
+        oversized.write_bytes(b" " * (64 * 1024 + 1))
+        for path in (
+            self.project.name, self.work / ".." / "work" / self.project.name,
+            link, linked_parent / self.project.name, self.work, pipe,
+        ):
+            with self.subTest(path=path):
+                self.assert_stopped(self.selection(
+                    "--trusted-project-config", str(path), "--tier", "T2", available=("T2", "T3"),
+                ), "unsafe_configuration_path")
+        self.assert_stopped(self.selection(
+            "--trusted-project-config", str(oversized), available=("T2",),
+        ), "configuration_too_large")
+        self.project.write_bytes(self.project.read_bytes().ljust(64 * 1024))
+        self.assert_selection(self.selection(
+            "--trusted-project-config", str(self.project), available=("T3",),
+        ), "T3", source="trusted_project")
 
 
 class DelegationUsage(unittest.TestCase):
@@ -562,6 +798,16 @@ class PluginCLI(unittest.TestCase):
         parameters = spawn[0]["parameters"]["properties"]
         self.assertLessEqual({"message", "model", "reasoning_effort", "fork_turns"}, set(parameters))
 
+        model = tomllib.loads((installed / MODELS).read_text(encoding="utf-8"))["tiers"]["T2"]
+        result = subprocess.run(
+            [sys.executable, "-I", str(installed / POLICY_SCRIPT), "--role", "implementer",
+             "--available", model["model"], model["reasoning_effort"]],
+            cwd=self.work, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["tier"], report["source"]), ("T2", "bundled"))
+
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
         self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), set())
@@ -571,7 +817,7 @@ class PluginCLI(unittest.TestCase):
     def test_installed_usage_ignores_same_named_work_files(self):
         installed = self.register_and_install()
         instructions = (installed / MODEL_SELECTION).read_text(encoding="utf-8")
-        command, = re.findall(r'`python3 -I "(\$plugin_dir/[^"\n]+)"', instructions)
+        command, = re.findall(r'`python3 -I "(\$plugin_dir/[^"\n]*usage\.py)"', instructions)
         script = Path(command.replace("$plugin_dir", str(installed), 1))
         self.assertEqual(script.resolve(), installed / USAGE_SCRIPT)
         for path in (self.work / script.name, self.work / USAGE_SCRIPT):
@@ -633,7 +879,7 @@ class PluginCLI(unittest.TestCase):
 
     def test_preserves_existing_assets_through_update_and_removal(self):
         config = self.target / "config.toml"
-        settings = 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "medium"\n'
+        settings = 'model = "fixture-model"\nmodel_reasoning_effort = "medium"\n'
         config.write_text(settings, encoding="utf-8")
         original_settings = tomllib.loads(settings)
         store = self.home / ".codex-retrospective"
