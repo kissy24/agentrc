@@ -1,0 +1,48 @@
+[tiers.T1]
+model = "gpt-6-luna"
+reasoning_effort = "high"
+
+[tiers.T2]
+model = "gpt-6.2-sol"
+reasoning_effort = "medium"
+fallback_tiers = ["T3"]
+
+[tiers.T3]
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+
+[tiers.T4]
+model = "gpt-6.3-astra"
+reasoning_effort = "medium"
+fallback_tiers = ["T5"]
+
+[tiers.T5]
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
+
+[tiers.R1]
+model = "gpt-6.2-sol"
+reasoning_effort = "medium"
+fallback_tiers = ["R2"]
+
+[tiers.R2]
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+
+[tiers.R3]
+model = "gpt-6.3-astra"
+reasoning_effort = "medium"
+fallback_tiers = ["R4"]
+
+[tiers.R4]
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
+
+[tiers.S1]
+model = "gpt-6.3-astra"
+reasoning_effort = "medium"
+fallback_tiers = ["S2"]
+
+[tiers.S2]
+model = "gpt-6.3-astra"
+reasoning_effort = "high"
