@@ -23,20 +23,21 @@ SKILL = Path("skills/swarm/SKILL.md")
 DOCSLIM = Path("skills/docslim/SKILL.md")
 SKILL_POLICY = SKILL.parent / "agents/openai.yaml"
 ROLE_CHECKS = {
-    "analyst": ("原因", "仮説", "代替案"),
+    "analyst": ("原因", "判断材料", "未確認"),
     "validator": ("原依頼", "受け入れ条件", "未確認"),
     "implementer": ("割り当て", "テスト担当", "検証結果"),
-    "tester": ("期待結果", "境界値", "再現"),
-    "reviewer": ("差分", "回帰|既存機能", "重大|重要度"),
-    "security-reviewer": ("信頼境界", "認証|認可", "復旧"),
+    "tester": ("独立", "割り当て", "条件ID"),
+    "reviewer": ("独立", "回帰|既存機能", "重大|重要度"),
+    "security-reviewer": ("信頼境界", "復旧", "残存リスク"),
 }
-MODEL_SELECTION = SKILL.parent / "references/model-selection.md"
-OPERATIONS = SKILL.parent / "references/operations.md"
-REVIEW_POLICY = SKILL.parent / "references/review-policy.md"
-ROLE_FILES = {name: SKILL.parent / "roles" / f"{name}.md" for name in ROLE_CHECKS}
-REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY)
+MODEL_SELECTION = Path("config/model-selection.md")
+OPERATIONS = Path("harness/operations.md")
+REVIEW_POLICY = Path("harness/review-policy.md")
+METHODS = SKILL.parent / "methods.md"
+ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
+REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, METHODS)
 SKILL_DOCUMENTS = {SKILL, DOCSLIM, *REFERENCE_FILES, *ROLE_FILES.values()}
-USAGE_SCRIPT = SKILL.parent / "scripts/usage.py"
+USAGE_SCRIPT = Path("harness/usage.py")
 PACKAGE_FILES = {MANIFEST, SKILL_POLICY, USAGE_SCRIPT, *SKILL_DOCUMENTS}
 TIERS = {
     "T1": ("gpt-6-luna", "high"),
@@ -53,6 +54,8 @@ TIERS = {
 }
 PLUGIN_ID = "agentrc@agentrc"
 CODEX = shutil.which("codex")
+LEGACY_VERSION = "0.7.0"
+LEGACY_USAGE_SCRIPT = SKILL.parent / "scripts/usage.py"
 
 
 def read_json(path):
@@ -108,9 +111,9 @@ class PluginPackage(unittest.TestCase):
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
         skill = read_package_text(SKILL)
-        for document in (*REFERENCE_FILES, *ROLE_FILES.values()):
+        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT):
             with self.subTest(document=document):
-                self.assertIn(f"]({document.relative_to(SKILL.parent).as_posix()})", skill)
+                self.assertIn(f"]({os.path.relpath(document, SKILL.parent)})", skill)
         for relative in sorted(SKILL_DOCUMENTS):
             path = package / relative
             content = read_package_text(relative)
@@ -209,7 +212,19 @@ class PluginPackage(unittest.TestCase):
                 for check in (*checks, "再委譲", "マージ", "配備"):
                     self.assertRegex(instructions, check)
                 if role not in ("implementer", "tester"):
-                    self.assertRegex(instructions, "読み取り専用|(?:ファイル|成果物)の?変更")
+                    self.assertRegex(instructions, "読み取り専用|(?:ファイル|成果物)の?変更[^。\n]*行わない")
+
+    def test_technical_methods_preserve_existing_checks(self):
+        paragraphs = policy_paragraphs(read_package_text(METHODS))
+        for terms in (
+            ("仮説", "原因", "再現"),
+            ("代替案", "復旧"),
+            ("実装案を見る前", "期待結果", "境界値", "既存動作", "再現"),
+            ("差分", "検証の証拠", "直接確認"),
+            ("認証", "認可", "データ保全"),
+        ):
+            with self.subTest(terms=terms):
+                self.assert_policy_paragraph(paragraphs, *terms)
 
     def test_model_and_review_tiers(self):
         rows = {}
@@ -493,46 +508,50 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{args}\n{result.stderr}")
         return json.loads(result.stdout)
 
-    def skill_is_visible(self, prompt, *names):
-        return any(
-            name in content.get("text", "")
+    def visible_plugin_skills(self, prompt):
+        return {
+            name
             for item in prompt if item.get("type") == "message"
             for content in item.get("content", [])
-            for name in names
-        )
+            for name in re.findall(r"\bagentrc:[\w-]+", content.get("text", ""))
+        }
 
     def register_and_install(self):
         registration = self.invoke("plugin", "marketplace", "add", str(self.source), "--json")
         self.assertEqual(registration["marketplaceName"], "agentrc")
+        return self.install_plugin()
+
+    def install_plugin(self):
         install = self.invoke("plugin", "add", PLUGIN_ID, "--json")
         self.assertEqual(install["pluginId"], PLUGIN_ID)
-        return Path(install["installedPath"])
+        installed = Path(install["installedPath"]).resolve()
+        self.assertTrue(installed.is_relative_to(self.target), installed)
+        return installed
 
     def remove_plugin_and_marketplace(self):
         self.invoke("plugin", "remove", PLUGIN_ID, "--json")
         self.invoke("plugin", "marketplace", "remove", "agentrc", "--json")
 
-    def test_install_removal_and_skill_visibility(self):
-        hidden_skills = ("agentrc:swarm", "agentrc:delegation")
-        docslim = "agentrc:docslim"
-        all_skills = (*hidden_skills, docslim)
-        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input"), *all_skills))
-        installed = self.register_and_install()
-        self.assertTrue(installed.resolve().is_relative_to(self.target), installed)
-        for relative in PACKAGE_FILES:
+    def assert_current_package_installed(self, installed):
+        for relative in sorted(PACKAGE_FILES):
             self.assertEqual(
                 (installed / relative).read_bytes(),
                 (self.source / PLUGIN / relative).read_bytes(),
                 relative,
             )
+        self.assertFalse((installed / LEGACY_USAGE_SCRIPT).exists())
         plugins = self.invoke("plugin", "list", "--marketplace", "agentrc", "--json")
         plugin, = plugins["installed"]
         self.assertEqual(plugin["pluginId"], PLUGIN_ID)
         self.assertTrue(plugin["enabled"])
 
+    def test_install_removal_and_skill_visibility(self):
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), set())
+        installed = self.register_and_install()
+        self.assert_current_package_installed(installed)
+
         prompt = self.invoke("debug", "prompt-input", "READMEを調べてください。")
-        self.assertFalse(self.skill_is_visible(prompt, *hidden_skills))
-        self.assertTrue(self.skill_is_visible(prompt, docslim))
+        self.assertEqual(self.visible_plugin_skills(prompt), {"agentrc:docslim"})
         spawn = [
             tool
             for item in prompt if item.get("type") == "additional_tools"
@@ -545,11 +564,74 @@ class PluginCLI(unittest.TestCase):
 
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
-        self.assertFalse(self.skill_is_visible(self.invoke("debug", "prompt-input"), *all_skills))
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), set())
         marketplaces = self.invoke("plugin", "marketplace", "list", "--json")
         self.assertEqual(marketplaces["marketplaces"], [])
 
-    def test_preserves_existing_assets(self):
+    def test_installed_usage_ignores_same_named_work_files(self):
+        installed = self.register_and_install()
+        instructions = (installed / MODEL_SELECTION).read_text(encoding="utf-8")
+        command, = re.findall(r'`python3 -I "(\$plugin_dir/[^"\n]+)"', instructions)
+        script = Path(command.replace("$plugin_dir", str(installed), 1))
+        self.assertEqual(script.resolve(), installed / USAGE_SCRIPT)
+        for path in (self.work / script.name, self.work / USAGE_SCRIPT):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("raise SystemExit('wrong usage.py')\n", encoding="utf-8")
+
+        usage_home = self.root / "usage state"
+        thread_id = "00000000-0000-4000-8000-000000000001"
+        rollout = usage_home / "sessions" / f"rollout-{thread_id}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        database_path = usage_home / "state_5.sqlite"
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute(
+                "CREATE TABLE threads (id TEXT, agent_path TEXT, rollout_path TEXT, model TEXT, reasoning_effort TEXT)"
+            )
+            database.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?)",
+                (thread_id, "/root", str(rollout), "fixture-model", "high"),
+            )
+        start = "2026-12-30T12:00:00Z"
+        tokens = {"input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 3, "total_tokens": 23}
+        events = (
+            {"type": "session_meta", "payload": {"id": thread_id}},
+            {"timestamp": start, "type": "event_msg", "payload": {"type": "task_started"}},
+            {
+                "timestamp": "2026-12-30T12:01:00Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": {"total_token_usage": tokens}},
+            },
+        )
+        rollout.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-I", str(script)], cwd=self.work,
+            env=self.env | {"CODEX_HOME": str(usage_home), "CODEX_THREAD_ID": thread_id},
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["since"], start)
+        self.assertEqual(report["totals"], {"uncached": 15, "cached": 5, "output": 3, "total": 23})
+        row, = report["rows"]
+        self.assertEqual(
+            (row["agent"], row["model"], row["reasoning_effort"], row["error"]),
+            ("/root", "fixture-model", "high", None),
+        )
+
+    def write_legacy_package(self):
+        # 同じプラグインIDと旧パスの検証に必要な最小限のローカル配布物を作る。
+        files = {
+            MANIFEST: json.dumps({"name": "agentrc", "version": LEGACY_VERSION, "description": "Legacy layout"}),
+            SKILL: "---\nname: swarm\ndescription: Legacy swarm\n---\n\nLegacy swarm\n",
+            DOCSLIM: "---\nname: docslim\ndescription: Legacy docslim\n---\n\nLegacy docslim\n",
+            SKILL_POLICY: "policy:\n  allow_implicit_invocation: false\n",
+            LEGACY_USAGE_SCRIPT: "# Legacy usage path\n",
+        }
+        for relative, content in files.items():
+            path = self.source / PLUGIN / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    def test_preserves_existing_assets_through_update_and_removal(self):
         config = self.target / "config.toml"
         settings = 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "medium"\n'
         config.write_text(settings, encoding="utf-8")
@@ -569,9 +651,8 @@ class PluginCLI(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(0o600)
 
-        for step in (self.register_and_install, self.remove_plugin_and_marketplace):
-            with self.subTest(step=step.__name__):
-                step()
+        def assert_assets_preserved(stage):
+            with self.subTest(stage=stage):
                 current_settings = tomllib.loads(config.read_text(encoding="utf-8"))
                 for setting, value in original_settings.items():
                     self.assertEqual(current_settings[setting], value, setting)
@@ -581,6 +662,33 @@ class PluginCLI(unittest.TestCase):
                     self.assertTrue(stat.S_ISREG(mode), path)
                     self.assertEqual(stat.S_IMODE(mode), 0o600, path)
                     self.assertEqual(path.read_bytes(), data, path)
+
+        package = self.source / PLUGIN
+        new_package = self.root / "new package"
+        package.rename(new_package)
+        self.write_legacy_package()
+        previous = self.register_and_install()
+        self.assertEqual(read_json(previous / MANIFEST)["version"], LEGACY_VERSION)
+        self.assertTrue((previous / LEGACY_USAGE_SCRIPT).is_file())
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), {"agentrc:docslim"})
+        assert_assets_preserved("install legacy layout")
+
+        shutil.rmtree(package)
+        new_package.rename(package)
+        installed = self.install_plugin()
+        self.assertNotEqual(installed, previous)
+        self.assert_current_package_installed(installed)
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), {"agentrc:docslim"})
+        assert_assets_preserved("update")
+
+        self.assertEqual(self.install_plugin(), installed)
+        self.assert_current_package_installed(installed)
+        assert_assets_preserved("repeat update")
+
+        self.remove_plugin_and_marketplace()
+        self.assertFalse(installed.exists())
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), set())
+        assert_assets_preserved("remove")
 
 
 if __name__ == "__main__":
