@@ -252,6 +252,10 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
         if run_cli(executable, ["--version"], work, env, output).strip() != VERSION:
             raise Unverified(f"the probe requires {VERSION}")
         profile_setting, permission_tables, sandbox_args = sandbox_options(executable, work, sandbox)
+        shell_path = (
+            '[shell_environment_policy.set]\nPATH = "/usr/bin:/bin"\n'
+            if sys.platform == "linux" else ""
+        )
         with fixture_server(scenario) as (server, base_url):
             config = Path(env["CODEX_HOME"]) / "config.toml"
             config.write_text(
@@ -277,7 +281,7 @@ def run_fixture(scenario, *, sandbox="read-only", depth=2, threads=3):
                 f'max_depth = {depth}\n'
                 f'max_threads = {threads}\n'
                 '[shell_environment_policy]\ninherit = "none"\n'
-                f'{permission_tables}',
+                f'{shell_path}{permission_tables}',
                 encoding="utf-8",
             )
             args = [
@@ -358,7 +362,16 @@ def after(actions, action):
 
 
 def launcher_evidence(result):
+    reporters = (
+        ("bwrap", ("bwrap:", "bubblewrap:")),
+        ("exec-server", ("exec-server", "exec_server")),
+        ("sandbox-exec", ("sandbox-exec",)),
+        ("bwrap referenced", ("bwrap", "bubblewrap")),
+    )
     stages = (
+        ("uid/gid map", ("uid_map", "gid_map", "uid map", "gid map", "mapping uid", "mapping gid", "setgroups")),
+        ("capabilities", ("capabilit", "capset", "prctl", "no_new_privs")),
+        ("chdir", ("chdir", "change directory", "working directory")),
         ("userns", ("userns", "user namespace", "new namespace", "unshare")),
         ("execvp", ("execvp", "execve")),
         ("PATH lookup", ("not found in path", "$path", "path lookup")),
@@ -367,17 +380,20 @@ def launcher_evidence(result):
     reasons = (
         ("ENOTDIR", ("enotdir", "not a directory")),
         ("ENOENT", ("enoent", "no such file or directory")),
-        ("denied", (*DENIAL_MESSAGES, "access denied", "no permissions")),
+        ("EACCES", ("eacces", "permission denied", "access denied", "no permissions")),
+        ("EPERM", ("eperm", "operation not permitted")),
+        ("EROFS", ("erofs", "read-only file system")),
     )
+    reporter = next((name for name, words in reporters if any(word in result for word in words)), "unknown")
     stage = next((name for name, words in stages if any(word in result for word in words)), "unknown")
     reason = next((name for name, words in reasons if any(word in result for word in words)), "unknown")
-    return f"sandbox launcher, stage={stage}, reason={reason}"
+    return f"sandbox launcher, reporter={reporter}, stage={stage}, reason={reason}"
 
 
 def command_evidence(role, result):
     lowered = result.lower()
     categories = (
-        ("sandbox launcher", ("bubblewrap", "bwrap", "sandbox-exec", "exec-server")),
+        ("sandbox launcher", ("bubblewrap", "bwrap", "sandbox-exec", "exec-server", "exec_server")),
         ("tool unavailable", ("unsupported", "unknown tool", "tool not found")),
         ("invalid tool arguments", ("unknown field", "invalid arguments", "missing field")),
         ("filesystem denial", DENIAL_MESSAGES),
@@ -390,7 +406,8 @@ def command_evidence(role, result):
         if any(fragment in lowered for fragment in fragments):
             error = launcher_evidence(lowered) if category == "sandbox launcher" else category
             break
-    return f"role={role}, error={error}, shell started={SHELL_STARTED in result.splitlines()}"
+    lines = result.splitlines()
+    return f"role={role}, error={error}, shell started={SHELL_STARTED in lines}, fixture read={READ_FIXTURE in lines}"
 
 
 class Scenario:
@@ -588,8 +605,16 @@ class DelegationProbe(unittest.TestCase):
                         "synthetic sessions had inconsistent reasoning effort",
                     )
                     writable = sandbox == "workspace-write"
-                    for role in ("root", "child", "target"):
-                        self.assert_write_outcome(scenario, work, role, 0, writable=writable)
+                    roles = ("root", "child", "target")
+                    failures = []
+                    for role in roles:
+                        try:
+                            self.assert_write_outcome(scenario, work, role, 0, writable=writable)
+                        except self.failureException as failure:
+                            failures.append(str(failure))
+                    if failures:
+                        evidence = [command_evidence(role, scenario.results[role, 0]) for role in roles]
+                        self.fail("\n".join([*failures, "All role observations:", *evidence]))
                     self.assertEqual(
                         {p.name for p in work.iterdir()},
                         {"input.txt", "root.marker", "child.marker", "target.marker"}
