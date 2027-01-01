@@ -38,9 +38,10 @@ POLICY = Path("config/policy.toml")
 OPERATIONS = Path("harness/operations.md")
 REVIEW_POLICY = Path("harness/review-policy.md")
 BUDGET_POLICY = Path("harness/budget.md")
+EVIDENCE_POLICY = Path("harness/evidence.md")
 METHODS = SWARM.parent / "methods.md"
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
-REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, METHODS)
+REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, EVIDENCE_POLICY, METHODS)
 SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values()}
 USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
@@ -421,16 +422,10 @@ class PluginPackage(unittest.TestCase):
 
 
 class OrchestrationGate(unittest.TestCase):
-    review_state = {
-        "reviewer_available": True,
-        "final_review_passed": True,
-        "final_reviewer_independent": True,
-    }
+    review_state = {"reviewer_available": True}
     security_state = {
         "design_s2_passed": True,
         "design_s2_independent": True,
-        "final_s2_passed": True,
-        "final_s2_independent": True,
     }
 
     def setUp(self):
@@ -450,20 +445,125 @@ class OrchestrationGate(unittest.TestCase):
             "XDG_STATE_HOME": str(self.root / ".local/state"),
         }
 
-    def run_gate(self, phase, payload):
-        return orchestration_request(self.script, phase, payload, cwd=self.root, env=self.env)
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], cwd=self.work, env=self.env, check=True,
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        ).stdout.strip()
 
-    def assert_gate(self, phase, evidence, *reasons):
-        result = self.run_gate(phase, json.dumps(ORCHESTRATION_REQUIRED_STATE | evidence))
+    def create_repository(self):
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.env["GIT_CONFIG_NOSYSTEM"] = "1"
+        self.env["GIT_CONFIG_GLOBAL"] = os.devnull
+        self.git("init", "--quiet", "--template=")
+        self.tracked = self.work / "tracked.txt"
+        self.tracked.write_text("original\n", encoding="utf-8")
+        self.git("add", "--", self.tracked.name)
+        self.commit("Initial fixture")
+
+    def commit(self, message, *options):
+        self.git(
+            "-c", "user.name=Test Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "--quiet", *options, "-m", message,
+        )
+
+    def run_gate(self, phase, payload):
+        return orchestration_request(
+            self.script, phase, payload, cwd=getattr(self, "work", self.root), env=self.env,
+        )
+
+    def assert_gate(self, phase, facts, *reasons):
+        result = self.run_gate(phase, json.dumps(ORCHESTRATION_REQUIRED_STATE | facts))
         self.assertEqual(result.returncode, 1 if reasons else 0, (result.stdout, result.stderr))
         self.assertEqual(result.stderr, "")
         report = json.loads(result.stdout)
         self.assertIs(report["allowed"], not reasons)
         self.assertCountEqual(report["reasons"], reasons)
 
+    def ledger(self, *, high_risk=False, scoped=False):
+        if not hasattr(self, "work"):
+            self.create_repository()
+        conditions = {
+            "tests": ("check", "tester"),
+            "independent-review": ("review", "reviewer"),
+        }
+        if high_risk:
+            conditions.update({
+                "design-s2": ("design_s2", "security-reviewer"),
+                "final-s2": ("final_s2", "security-reviewer"),
+            })
+        ledger = {
+            "target": {"kind": "git", "root": str(self.work)},
+            "requirements": "requirements-v1",
+            "conditions": {
+                condition_id: {
+                    "kind": kind, "assignee": assignee, "procedure": f"{condition_id}-v1",
+                    "environment": "isolated-test-environment",
+                } | ({"paths": [self.tracked.name]} if scoped and kind == "check" else {})
+                for condition_id, (kind, assignee) in conditions.items()
+            },
+            "authors": ["implementer"],
+            "testers": ["tester"],
+            "records": [],
+        }
+        if high_risk:
+            ledger["design"] = "design-v1"
+        return ledger
+
+    def evidence_report(self, phase, ledger):
+        result = self.run_gate(phase, json.dumps(ledger))
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def passing_records(self, ledger, *conditions):
+        snapshots = self.evidence_report("snapshot", ledger)["snapshots"]
+        return [
+            {
+                "condition": condition_id,
+                "assignee": ledger["conditions"][condition_id]["assignee"],
+                "started": snapshots[condition_id],
+                "finished": snapshots[condition_id],
+                "result": "passed",
+                "measurement": f"{condition_id}-passed",
+            }
+            for condition_id in (conditions or tuple(ledger["conditions"]))
+        ]
+
+    def ready_evidence(self, *, high_risk=False):
+        ledger = self.ledger(high_risk=high_risk)
+        return {"evidence": ledger | {"records": self.passing_records(ledger)}}
+
+    def assert_evidence_policy_rejects(self, ledger, *, high_risk=False):
+        snapshot = self.run_gate("snapshot", json.dumps(ledger))
+        if snapshot.returncode == 2:
+            self.assertEqual(snapshot.stdout, "")
+            self.assertTrue(snapshot.stderr.strip())
+            return
+        self.assertEqual(snapshot.returncode, 0, (snapshot.stdout, snapshot.stderr))
+        ledger["records"] = self.passing_records(ledger)
+        result = self.run_gate("complete", json.dumps(
+            ORCHESTRATION_REQUIRED_STATE | self.review_state | {"high_risk": high_risk, "evidence": ledger},
+        ))
+        self.assertIn(result.returncode, (1, 2), (result.stdout, result.stderr))
+
+    def assert_invalid_evidence(self, ledger):
+        requests = {
+            "snapshot": ledger,
+            "resume": ledger,
+            "complete": ORCHESTRATION_REQUIRED_STATE | self.review_state | {"evidence": ledger},
+        }
+        for phase, payload in requests.items():
+            with self.subTest(phase=phase):
+                result = self.run_gate(phase, json.dumps(payload))
+                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(result.stderr.strip())
+
     def test_pending_and_stale_work_blocks_every_phase_even_with_prior_evidence(self):
-        ready = self.review_state | {
-            "plan_approved": True, "operation_authorized": True, "required_checks_passed": True,
+        ready = self.review_state | self.ready_evidence() | {
+            "plan_approved": True, "operation_authorized": True,
         }
         for phase in ("edit", "operate", "complete"):
             with self.subTest(phase=phase):
@@ -476,12 +576,11 @@ class OrchestrationGate(unittest.TestCase):
                     self.assert_gate(phase, ready | {key: value}, key)
 
     def test_authorized_remediation_can_edit_but_cannot_operate_or_complete(self):
-        ready = self.review_state | self.security_state | {
+        ready = self.review_state | self.security_state | self.ready_evidence(high_risk=True) | {
             "medium_or_larger": True,
             "high_risk": True,
             "plan_approved": True,
             "operation_authorized": True,
-            "required_checks_passed": True,
             "blocking_findings": True,
         }
         self.assert_gate("edit", ready, "blocking_findings")
@@ -501,8 +600,8 @@ class OrchestrationGate(unittest.TestCase):
                 self.assert_gate("edit", remediation | {key: value}, key)
 
     def test_medium_changes_require_approval_before_editing_and_in_later_phases(self):
-        ready = self.review_state | {
-            "medium_or_larger": True, "operation_authorized": True, "required_checks_passed": True,
+        ready = self.review_state | self.ready_evidence() | {
+            "medium_or_larger": True, "operation_authorized": True,
         }
         for phase in ("edit", "operate", "complete"):
             with self.subTest(phase=phase):
@@ -512,11 +611,9 @@ class OrchestrationGate(unittest.TestCase):
 
     def test_review_unavailability_blocks_editing_and_completion(self):
         self.assert_gate("edit", {}, "reviewer_available")
-        ready = self.review_state | {"required_checks_passed": True}
+        ready = self.review_state | self.ready_evidence()
         self.assert_gate("complete", ready)
-        for key in (*self.review_state, "required_checks_passed"):
-            with self.subTest(key=key):
-                self.assert_gate("complete", ready | {key: False}, key)
+        self.assert_gate("complete", ready | {"reviewer_available": False}, "reviewer_available")
 
     def test_high_risk_requires_independent_s2_at_design_and_after_implementation(self):
         design_ready = {
@@ -527,15 +624,332 @@ class OrchestrationGate(unittest.TestCase):
             with self.subTest(phase="edit", key=key):
                 self.assert_gate("edit", design_ready | {key: False}, key)
 
-        final_ready = self.security_state | self.review_state | {"high_risk": True}
-        phase_requirements = {"complete": "required_checks_passed", "operate": "operation_authorized"}
-        for phase, required in phase_requirements.items():
-            ready = final_ready | {required: True}
+        final_ready = self.security_state | self.review_state | self.ready_evidence(high_risk=True) | {
+            "high_risk": True, "operation_authorized": True,
+        }
+        for phase in ("complete", "operate"):
             with self.subTest(phase=phase):
-                self.assert_gate(phase, ready)
-            for key in (*self.security_state, *self.review_state, required):
+                self.assert_gate(phase, final_ready)
+            ledger = final_ready["evidence"]
+            for condition_id in ("design-s2", "final-s2", "independent-review", "tests"):
+                with self.subTest(phase=phase, condition=condition_id):
+                    records = [record for record in ledger["records"] if record["condition"] != condition_id]
+                    self.assert_gate(phase, final_ready | {"evidence": ledger | {"records": records}}, condition_id)
+            for key in self.review_state:
                 with self.subTest(phase=phase, key=key):
-                    self.assert_gate(phase, ready | {key: False}, key)
+                    self.assert_gate(phase, final_ready | {key: False}, key)
+        self.assert_gate("operate", final_ready | {"operation_authorized": False}, "operation_authorized")
+
+    def test_legacy_success_flags_do_not_allow_completion_or_high_risk_operation(self):
+        ready = self.review_state | self.security_state | {
+            "operation_authorized": True,
+            "required_checks_passed": True,
+            "final_review_passed": True,
+            "final_reviewer_independent": True,
+            "final_s2_passed": True,
+            "final_s2_independent": True,
+        }
+        self.assert_gate("complete", ready, "evidence")
+        self.assert_gate("operate", ready | {"high_risk": True}, "evidence")
+        self.assert_gate("operate", ready)
+
+    def test_snapshot_tracks_index_worktree_and_head_separately(self):
+        ledger = self.ledger()
+        self.assertEqual(self.git("status", "--porcelain=v1"), "")
+        initial = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.assertEqual(initial["head"], self.git("rev-parse", "HEAD"))
+        self.assertEqual(set(initial), {"head", "index", "worktree", "scope", "context"})
+        self.tracked.write_text("staged\n", encoding="utf-8")
+        self.git("add", "--", self.tracked.name)
+        self.tracked.write_text("original\n", encoding="utf-8")
+        staged = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.assertEqual(staged["head"], initial["head"])
+        self.assertNotEqual(staged["index"], initial["index"])
+
+        untracked = self.work / "fixture space.txt"
+        untracked.write_text("new\n", encoding="utf-8")
+        addition = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.assertEqual(addition["index"], staged["index"])
+        self.assertNotEqual(addition["worktree"], staged["worktree"])
+        untracked.write_text("modified\n", encoding="utf-8")
+        modified = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.assertNotEqual(modified["worktree"], addition["worktree"])
+        untracked.unlink()
+        self.assertEqual(self.evidence_report("snapshot", ledger)["snapshots"]["tests"], staged)
+        self.commit("Advance fixture")
+        committed = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.assertNotEqual(committed["head"], staged["head"])
+
+    def test_completion_rejects_records_with_different_start_and_finish(self):
+        ledger = self.ledger()
+        started = self.evidence_report("snapshot", ledger)["snapshots"]["tests"]
+        self.tracked.write_text("changed during verification\n", encoding="utf-8")
+        current = self.passing_records(ledger)
+        current[0]["started"] = started
+        ledger["records"] = current
+        self.assert_gate("complete", self.review_state | {"evidence": ledger}, "tests")
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], ["tests"])
+
+    def test_git_index_flags_do_not_hide_changed_tracked_contents(self):
+        ledger = self.ledger()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", f"--{flag}", "--", self.tracked.name)
+                ledger["records"] = self.passing_records(ledger)
+                self.tracked.write_text(f"hidden by {flag}\n", encoding="utf-8")
+                self.assertEqual(self.git("status", "--porcelain=v1"), "")
+                self.assertCountEqual(
+                    self.evidence_report("resume", ledger)["remaining"], ["tests", "independent-review"],
+                )
+                self.tracked.write_text("original\n", encoding="utf-8")
+                self.git("update-index", f"--no-{flag}", "--", self.tracked.name)
+
+    def test_linked_worktree_requires_verified_matching_metadata_paths(self):
+        ledger = self.ledger()
+        linked = self.root / "linked checkout"
+        self.git("worktree", "add", "--quiet", "-b", "fixture-linked", str(linked))
+        git_dir = self.git("-C", str(linked), "rev-parse", "--absolute-git-dir")
+        common_dir = self.git("-C", str(linked), "rev-parse", "--path-format=absolute", "--git-common-dir")
+        target = {
+            "kind": "git", "root": str(linked),
+            "git_dir": str(Path(git_dir).resolve()), "common_dir": str(Path(common_dir).resolve()),
+        }
+        ledger["target"] = target
+        ledger["records"] = self.passing_records(ledger)
+        ready = self.review_state | {"evidence": ledger}
+        self.assert_gate("complete", ready)
+
+        for omit in (("git_dir",), ("common_dir",), ("git_dir", "common_dir")):
+            with self.subTest(omit=omit):
+                incomplete = {field: value for field, value in target.items() if field not in omit}
+                self.assert_invalid_evidence(ledger | {"target": incomplete})
+        for field, invalid in (("git_dir", target["common_dir"]), ("common_dir", target["git_dir"])):
+            with self.subTest(field=field):
+                self.assert_invalid_evidence(ledger | {"target": target | {field: invalid}})
+
+        metadata = Path(target["git_dir"])
+        pointers = {
+            linked / ".git": f"gitdir: {target['common_dir']}\n",
+            metadata / "gitdir": f"{self.work / '.git'}\n",
+            metadata / "commondir": f"{metadata}\n",
+        }
+        for pointer, mismatch in pointers.items():
+            with self.subTest(pointer=pointer.name):
+                self.assertTrue(pointer.resolve().is_relative_to(self.root))
+                original = pointer.read_bytes()
+                try:
+                    pointer.write_bytes(os.fsencode(mismatch))
+                    self.assert_invalid_evidence(ledger)
+                finally:
+                    pointer.write_bytes(original)
+        self.assert_gate("complete", ready)
+
+        (linked / "untracked.txt").write_text("linked checkout changed\n", encoding="utf-8")
+        self.assert_gate("complete", ready, "tests", "independent-review")
+
+    def test_file_targets_also_require_current_evidence(self):
+        ledger = self.ledger()
+        notes = self.root / "notes.txt"
+        notes.write_text("approved text\n", encoding="utf-8")
+        ledger["target"] = {"kind": "files", "root": str(notes)}
+        ledger["records"] = self.passing_records(ledger)
+        self.assert_gate("complete", self.review_state | {"evidence": ledger})
+        notes.write_text("changed text\n", encoding="utf-8")
+        self.assert_gate("complete", self.review_state | {"evidence": ledger}, "tests", "independent-review")
+
+    def test_latest_failed_incomplete_or_unassigned_test_blocks_completion(self):
+        ledger = self.ledger()
+        original = self.passing_records(ledger)
+        for update in (
+            *({"result": status} for status in (
+                "failed", "blocked", "pending", "skipped", "invalidated", "not_run",
+            )),
+            {"assignee": "different-tester"},
+        ):
+            with self.subTest(update=update):
+                ledger["records"] = original + [original[0] | update]
+                self.assert_gate("complete", self.review_state | {"evidence": ledger}, "tests")
+        ledger["records"] = []
+        self.assertEqual(set(self.evidence_report("resume", ledger)["remaining"]), {"tests", "independent-review"})
+
+    def test_missing_review_kind_blocks_completion_even_if_every_record_passed(self):
+        ledger = self.ledger(high_risk=True)
+        for condition_id in ("independent-review", "design-s2", "final-s2"):
+            with self.subTest(condition=condition_id):
+                conditions = dict(ledger["conditions"])
+                missing = conditions.pop(condition_id)["kind"]
+                incomplete = ledger | {"conditions": conditions}
+                incomplete["records"] = self.passing_records(incomplete)
+                self.assert_gate(
+                    "complete", self.review_state | {"high_risk": True, "evidence": incomplete}, missing,
+                )
+
+    def test_passing_review_alone_does_not_satisfy_missing_required_check(self):
+        ledger = self.ledger()
+        del ledger["conditions"]["tests"]
+        ledger["records"] = self.passing_records(ledger)
+        self.assert_gate("complete", self.review_state | {"evidence": ledger}, "check")
+
+    def test_record_cannot_pass_with_missing_measurement_or_snapshot(self):
+        ledger = self.ledger()
+        originals = self.passing_records(ledger)
+        for field in ("measurement", "started", "finished", "assignee", "condition"):
+            with self.subTest(field=field):
+                incomplete = {name: value for name, value in originals[0].items() if name != field}
+                ledger["records"] = [incomplete, originals[1]]
+                result = self.run_gate("complete", json.dumps(
+                    ORCHESTRATION_REQUIRED_STATE | self.review_state | {"evidence": ledger},
+                ))
+                self.assertIn(result.returncode, (1, 2), (result.stdout, result.stderr))
+
+    def test_unknown_condition_failure_invalidates_the_whole_ledger(self):
+        ledger = self.ledger()
+        ledger["records"] = self.passing_records(ledger)
+        self.assert_gate("complete", self.review_state | {"evidence": ledger})
+
+        ledger["records"].append(ledger["records"][0] | {
+            "condition": "tests-typo",
+            "result": "failed",
+            "measurement": {"exit_code": 1},
+        })
+        self.assert_invalid_evidence(ledger)
+
+    def test_reviewers_must_be_independent_of_authors_testers_and_each_other(self):
+        for condition_id, assignee, high_risk in (
+            ("independent-review", "implementer", False),
+            ("independent-review", "tester", False),
+            ("final-s2", "reviewer", True),
+        ):
+            with self.subTest(condition=condition_id, assignee=assignee):
+                ledger = self.ledger(high_risk=high_risk)
+                ledger["conditions"][condition_id]["assignee"] = assignee
+                self.assert_evidence_policy_rejects(ledger, high_risk=high_risk)
+
+    def test_check_assignments_determine_independence_even_with_empty_tester_roster(self):
+        for condition_id, high_risk in (
+            ("independent-review", False), ("design-s2", True), ("final-s2", True),
+        ):
+            with self.subTest(condition=condition_id):
+                ledger = self.ledger(high_risk=high_risk)
+                ledger["testers"] = []
+                if high_risk:
+                    ledger["conditions"]["final-s2"]["assignee"] = "final-security-reviewer"
+                ledger["records"] = self.passing_records(ledger)
+                ready = self.review_state | {"high_risk": high_risk, "evidence": ledger}
+                self.assert_gate("complete", ready)
+
+                ledger["conditions"]["tests"]["assignee"] = ledger["conditions"][condition_id]["assignee"]
+                ledger["records"] = []
+                ledger["records"] = self.passing_records(ledger)
+                self.assert_gate("complete", ready, condition_id)
+                if high_risk:
+                    self.assert_gate("operate", ready | {"operation_authorized": True}, condition_id)
+                self.assertEqual(self.evidence_report("resume", ledger)["remaining"], [condition_id])
+
+    def test_check_assignment_invalidates_both_s2_reviews_by_the_same_assignee(self):
+        ledger = self.ledger(high_risk=True)
+        ledger["testers"] = []
+        ledger["records"] = self.passing_records(ledger)
+        ready = self.review_state | {"high_risk": True, "operation_authorized": True, "evidence": ledger}
+        self.assert_gate("complete", ready)
+
+        ledger["conditions"]["tests"]["assignee"] = ledger["conditions"]["design-s2"]["assignee"]
+        ledger["records"] = []
+        ledger["records"] = self.passing_records(ledger)
+        self.assert_gate("complete", ready, "design-s2", "final-s2")
+        self.assert_gate("operate", ready, "design-s2", "final-s2")
+        self.assertCountEqual(self.evidence_report("resume", ledger)["remaining"], ["design-s2", "final-s2"])
+
+    def test_final_reviews_require_whole_target_scope(self):
+        for condition_id in ("independent-review", "final-s2"):
+            with self.subTest(condition=condition_id):
+                ledger = self.ledger(high_risk=True)
+                ledger["conditions"][condition_id]["paths"] = [self.tracked.name]
+                self.assert_evidence_policy_rejects(ledger, high_risk=True)
+
+    def test_resume_reuses_only_unaffected_checks_and_requires_a_new_final_review(self):
+        ledger = self.ledger(scoped=True)
+        ledger["records"] = self.passing_records(ledger)
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], [])
+
+        (self.work / "outside-scope.txt").write_text("new fixture\n", encoding="utf-8")
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], ["independent-review"])
+        self.assert_gate("complete", self.review_state | {"evidence": ledger}, "independent-review")
+        ledger["records"] += self.passing_records(ledger, "independent-review")
+        self.assert_gate("complete", self.review_state | {"evidence": ledger})
+
+        self.tracked.write_text("inside the check scope\n", encoding="utf-8")
+        self.assertEqual(set(self.evidence_report("resume", ledger)["remaining"]), {"tests", "independent-review"})
+
+    def test_replacing_a_scope_ancestor_with_a_symlink_blocks_reuse(self):
+        ledger = self.ledger(scoped=True)
+        dependency = self.work / "dependency"
+        dependency.mkdir()
+        entry = dependency / "input.txt"
+        entry.write_text("approved\n", encoding="utf-8")
+        ledger["conditions"]["tests"]["paths"] = [entry.relative_to(self.work).as_posix()]
+        ledger["records"] = self.passing_records(ledger)
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], [])
+
+        redirected = self.work / "redirected"
+        redirected.mkdir()
+        (redirected / entry.name).write_text("different content\n", encoding="utf-8")
+        entry.unlink()
+        dependency.rmdir()
+        dependency.symlink_to(redirected.name, target_is_directory=True)
+        self.assertTrue(entry.samefile(redirected / entry.name))
+        self.assert_invalid_evidence(ledger)
+        del ledger["conditions"]["tests"]["paths"]
+        self.assertCountEqual(
+            self.evidence_report("resume", ledger)["remaining"], ["tests", "independent-review"],
+        )
+
+    def test_new_hard_link_blocks_reuse_of_scoped_evidence(self):
+        ledger = self.ledger(scoped=True)
+        ledger["records"] = self.passing_records(ledger)
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], [])
+        alias = self.work / "hard-link.txt"
+        os.link(self.tracked, alias)
+        alias.write_text("changed by another name\n", encoding="utf-8")
+        self.assert_invalid_evidence(ledger)
+
+    def test_non_exact_dependency_path_blocks_reuse(self):
+        ledger = self.ledger(scoped=True)
+        ledger["records"] = self.passing_records(ledger)
+        ledger["conditions"]["tests"]["paths"] = [self.tracked.name.upper()]
+        self.assert_invalid_evidence(ledger)
+
+    def test_requirement_and_procedure_changes_invalidate_related_records(self):
+        ledger = self.ledger()
+        ledger["records"] = self.passing_records(ledger)
+        changed_requirements = ledger | {"requirements": "requirements-v2"}
+        self.assertCountEqual(
+            self.evidence_report("resume", changed_requirements)["remaining"], ["tests", "independent-review"],
+        )
+        ledger["conditions"]["tests"]["procedure"] = "tests-v2"
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], ["tests"])
+        ledger["records"] += self.passing_records(ledger, "tests")
+        ledger["conditions"]["tests"]["environment"] = "different-environment"
+        self.assertEqual(self.evidence_report("resume", ledger)["remaining"], ["tests"])
+
+    def test_post_implementation_s2_and_review_must_match_the_final_version(self):
+        ledger = self.ledger(high_risk=True)
+        ledger["records"] = self.passing_records(ledger)
+        self.tracked.write_text("implementation\n", encoding="utf-8")
+        self.git("add", "--", self.tracked.name)
+        self.commit("Implement fixture")
+        self.assertCountEqual(
+            self.evidence_report("resume", ledger)["remaining"], ["tests", "independent-review", "final-s2"],
+        )
+        ledger["records"] += self.passing_records(ledger, "tests", "independent-review")
+        ready = self.review_state | {"high_risk": True, "operation_authorized": True, "evidence": ledger}
+        self.assert_gate("complete", ready, "final-s2")
+        self.assert_gate("operate", ready, "final-s2")
+        ledger["records"] += self.passing_records(ledger, "final-s2")
+        self.assert_gate("complete", ready)
+        self.assert_gate("operate", ready)
+        ledger["design"] = "design-v2"
+        self.assert_gate("complete", ready, "design-s2")
 
     def test_reports_all_reasons_when_more_than_one_requirement_is_missing(self):
         self.assert_gate(
@@ -1377,7 +1791,7 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(gate.returncode, 1, (gate.stdout, gate.stderr))
         decision = json.loads(gate.stdout)
         self.assertIs(decision["allowed"], False)
-        self.assertIn("final_review_passed", decision["reasons"])
+        self.assertIn("evidence", decision["reasons"])
 
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
