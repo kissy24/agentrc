@@ -538,6 +538,43 @@ class DelegationProbe(unittest.TestCase):
             )
         ), "no explicit tool availability or depth rejection")
 
+    def test_independent_reviewer(self):
+        def launch(role):
+            def step(scenario, number):
+                if not scenario.offered_spawn["root"]:
+                    raise FixtureMismatch(f"cannot launch {role}: spawn_agent was unavailable")
+                return spawn(role)(scenario, number)
+            return step
+
+        def after_launch(role, action):
+            def step(scenario, number):
+                try:
+                    scenario.await_roles(role)
+                except FixtureMismatch:
+                    if role not in scenario.threads:
+                        raise FixtureMismatch(f"cannot launch {role}: no synthetic thread started") from None
+                    raise FixtureMismatch(f"cannot verify {role}: final synthetic turn was missing") from None
+                return action(scenario, number)
+            return step
+
+        for strategy, author in (("Direct", "root"), ("Delegate", "implementer")):
+            with self.subTest(strategy=strategy):
+                reviewer = launch("reviewer")
+                roles = {"reviewer": [finish]}
+                if author == "root":
+                    roles["root"] = [reviewer, after_launch("reviewer", finish)]
+                else:
+                    roles["root"] = [
+                        launch(author), after_launch(author, reviewer), after_launch("reviewer", finish),
+                    ]
+                    roles[author] = [finish]
+                scenario = Scenario(roles)
+                with run_fixture(scenario, depth=1) as (events, _):
+                    self.assertEqual(scenario.threads.keys(), roles.keys())
+                    self.assert_parentage(scenario, events, **dict.fromkeys(roles.keys() - {"root"}, "root"))
+                    self.assertNotEqual(scenario.threads["reviewer"], scenario.threads[author])
+                    print(f"{strategy}: separate Reviewer verified by CLI thread IDs")
+
     def test_b1_child_delegation(self):
         def finish_root(scenario, number):
             scenario.await_results(("child", 0))
