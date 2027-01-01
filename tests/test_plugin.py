@@ -37,13 +37,15 @@ MODELS = Path("config/models.toml")
 POLICY = Path("config/policy.toml")
 OPERATIONS = Path("harness/operations.md")
 REVIEW_POLICY = Path("harness/review-policy.md")
+BUDGET_POLICY = Path("harness/budget.md")
 METHODS = SWARM.parent / "methods.md"
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
-REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, METHODS)
+REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, METHODS)
 SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values()}
 USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
 ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
+BUDGET_SCRIPT = Path("harness/budget.py")
 ORCHESTRATION_REQUIRED_STATE = {
     "active": True,
     "medium_or_larger": False,
@@ -55,7 +57,7 @@ ORCHESTRATION_REQUIRED_STATE = {
 }
 PACKAGE_FILES = {
     MANIFEST, *SKILL_POLICIES.values(), MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT,
-    ORCHESTRATION_SCRIPT, *SKILL_DOCUMENTS,
+    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, *SKILL_DOCUMENTS,
 }
 TIERS = {
     "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
@@ -207,6 +209,21 @@ class PluginPackage(unittest.TestCase):
             r"|候補[^。\n]*選[^。\n]*だけでは[^。\n]*(?:完了しない|満たさない)",
         )
 
+    def test_race_fixes_selection_criteria_and_excludes_unverified_candidates(self):
+        instructions = read_package_text(ORCHESTRATE)
+        paragraphs = [paragraph for paragraph in policy_paragraphs(instructions) if "Race" in paragraph]
+        self.assert_policy_paragraph(paragraphs, "候補", "隔離")
+        policies = "\n".join(paragraphs)
+        self.assertRegex(policies, r"(?:起動前|事前).*採用基準|採用基準.*(?:起動前|事前)")
+        self.assertRegex(policies, r"対象版.*(?:検証|根拠)|(?:検証|根拠).*対象版")
+        self.assertRegex(policies, r"(?:未検証|検証できない|証拠が不足|証拠不足).*?(?:採用しない|採用不可|除外)")
+
+    def test_adversarial_assigns_independent_review_perspectives(self):
+        instructions = read_package_text(ORCHESTRATE)
+        paragraphs = [paragraph for paragraph in policy_paragraphs(instructions) if "Adversarial" in paragraph]
+        self.assert_policy_paragraph(paragraphs, "欠陥", "信頼境界", "独立")
+        self.assertRegex("\n".join(paragraphs), r"別(?:の)?(?:担当|スレッド)|異なる担当")
+
     def test_pending_user_decision_stops_dependent_changes(self):
         paragraphs = policy_paragraphs(read_package_text(ORCHESTRATE))
         self.assert_policy_paragraph(paragraphs, "停止", "回答を受けるまで", "依存")
@@ -345,6 +362,7 @@ class PluginPackage(unittest.TestCase):
             self.assertIn(required, skill)
         limits = tomllib.loads(read_package_text(POLICY))["limits"]
         self.assertEqual(limits["max_active"], 3)
+        self.assertEqual(limits["max_depth"], 2)
         selection = os.path.relpath(MODEL_SELECTION, ORCHESTRATE.parent)
         self.assert_policy_paragraph(
             policy_paragraphs(skill), "起動", f"]({selection}#設定の解決)", "実効上限を守り",
@@ -624,13 +642,13 @@ class DelegationPolicy(unittest.TestCase):
 
     def test_upper_bounds_apply_to_every_source(self):
         boundary = self.assert_selection(self.selection(
-            "--tier", "T3", "--max-active", "3", "--max-depth", "1", "--permission", "read",
+            "--tier", "T3", "--max-active", "3", "--max-depth", "2", "--permission", "read",
             available=("T3",),
         ), "T3", source="explicit")
-        self.assertEqual(boundary["limits"], {"max_active": 3, "max_depth": 1})
+        self.assertEqual(boundary["limits"], {"max_active": 3, "max_depth": 2})
         self.assertEqual(boundary["permissions"], ["read"])
         clamped = self.assert_selection(self.selection(
-            "--max-active", "4", "--max-depth", "2", available=("T2",),
+            "--max-active", "4", "--max-depth", "3", available=("T2",),
         ), "T2")
         self.assertEqual(clamped["limits"], boundary["limits"])
         self.assert_stopped(self.selection("--tier", "R1", available=("T2", "R1")), "invalid_arguments")
@@ -638,10 +656,10 @@ class DelegationPolicy(unittest.TestCase):
             with self.subTest(option=option):
                 path.write_text('[roles.implementer]\ntier = "T4"\n', encoding="utf-8")
                 self.assert_stopped(self.selection(option, str(path), available=("T2", "T4")), "invalid_configuration")
-                path.write_text("[limits]\nmax_active = 4\nmax_depth = 2\n", encoding="utf-8")
+                path.write_text("[limits]\nmax_active = 4\nmax_depth = 3\n", encoding="utf-8")
                 report = self.assert_selection(self.selection(option, str(path), available=("T2",)), "T2")
                 self.assertEqual(report["limits"], boundary["limits"])
-        self.user.write_text('permissions = ["read"]\n[limits]\nmax_active = 1\n', encoding="utf-8")
+        self.user.write_text('permissions = ["read"]\n[limits]\nmax_active = 1\nmax_depth = 1\n', encoding="utf-8")
         self.project.write_text('permissions = ["read", "write"]\n[limits]\nmax_active = 2\n', encoding="utf-8")
         report = self.assert_selection(self.selection(
             "--user-config", str(self.user), "--trusted-project-config", str(self.project),
@@ -762,6 +780,236 @@ class DelegationPolicy(unittest.TestCase):
         self.assert_selection(self.selection(
             "--trusted-project-config", str(self.project), available=("T3",),
         ), "T3", source="trusted_project")
+
+
+class DelegationBudget(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="agentrc-budget-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.work = self.root / "work"
+        self.source = self.work / "source"
+        self.source.mkdir(parents=True)
+        self.script = self.root / BUDGET_SCRIPT.name
+        shutil.copyfile(ROOT / PLUGIN / BUDGET_SCRIPT, self.script)
+        self.env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.root),
+            "CODEX_HOME": str(self.root / ".codex"),
+            "TMPDIR": str(self.root),
+            "XDG_CACHE_HOME": str(self.root / ".cache"),
+            "XDG_CONFIG_HOME": str(self.root / ".config"),
+            "XDG_DATA_HOME": str(self.root / ".local/share"),
+            "XDG_STATE_HOME": str(self.root / ".local/state"),
+        }
+
+    def reservation(self, assignment, *, parent="root", role="implementer", mode="direct", writes=(), **fields):
+        return {
+            "type": "reserve", "id": assignment, "parent": parent, "role": role, "mode": mode,
+            "permissions": ["read", "write"] if writes else ["read"],
+            "read_paths": [str(self.work)], "write_paths": [str(path) for path in writes],
+            "scope_enforced": True,
+        } | fields
+
+    def payload(self, events, next_event=None, **fields):
+        request = {
+            "limits": {"max_active": 3, "max_depth": 2},
+            "root": {
+                "permissions": ["read", "write"],
+                "read_paths": [str(self.work)], "write_paths": [str(self.work)],
+            },
+            "expected_revision": len(events), "events": events,
+        }
+        if next_event is not None:
+            request["next_event"] = next_event
+        return request | fields
+
+    def run_budget(self, payload):
+        return subprocess.run(
+            [sys.executable, "-I", str(self.script)], input=payload, cwd=self.work, env=self.env,
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+
+    def assert_budget(self, events, next_event=None, *, reason=None, **fields):
+        result = self.run_budget(json.dumps(self.payload(events, next_event, **fields)))
+        self.assertEqual(result.returncode, 1 if reason else 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        self.assertIs(report["allowed"], reason is None)
+        if reason:
+            self.assertIn(reason, report["reasons"])
+        else:
+            self.assertEqual(report["reasons"], [])
+            self.assertEqual(report["revision"], len(events) + (next_event is not None))
+        return report
+
+    def test_direct_and_proxy_share_depth_and_review_capacity(self):
+        for mode in ("direct", "proxy"):
+            with self.subTest(mode=mode):
+                events = [self.reservation("child"), {"type": "start", "id": "child"}]
+                grandchild = self.reservation("grandchild", parent="child", mode=mode, parent_write_paused=True)
+                report = self.assert_budget(events, grandchild)
+                self.assertEqual({entry["id"] for entry in report["active"]}, {"child", "grandchild"})
+                entry, = (entry for entry in report["active"] if entry["id"] == "grandchild")
+                self.assertEqual((entry["parent"], entry["mode"], entry["depth"]), ("child", mode, 2))
+                self.assert_budget(events, grandchild, limits={"max_active": 3, "max_depth": 1}, reason="depth_limit")
+
+                events.extend((grandchild, {"type": "start", "id": "grandchild"}))
+                other_mode = "proxy" if mode == "direct" else "direct"
+                self.assert_budget(events, self.reservation(
+                    "sibling", parent="child", mode=other_mode, parent_write_paused=True,
+                ), reason="review_slot_reserved")
+                self.assert_budget(events, self.reservation(
+                    "great-grandchild", parent="grandchild", role="reviewer", mode=other_mode,
+                    parent_write_paused=True,
+                ), reason="depth_limit")
+                reviewer = self.reservation("review", role="reviewer")
+                report = self.assert_budget(events, reviewer)
+                self.assertEqual(len(report["active"]), 3)
+                self.assert_budget(events + [reviewer], self.reservation(
+                    "security", role="security-reviewer",
+                ), reason="active_limit")
+
+    def test_lower_environment_limits_require_serial_review(self):
+        limits = {"max_active": 1, "max_depth": 1}
+        worker = self.reservation("work")
+        reviewer = self.reservation("review", role="reviewer")
+        report = self.assert_budget([], worker, limits=limits)
+        self.assertEqual(len(report["active"]), 1)
+        self.assert_budget([worker], reviewer, limits=limits, reason="active_limit")
+        release = {"type": "release", "id": "work", "confirmed": True, "outcome": "finished"}
+        report = self.assert_budget([worker, {"type": "start", "id": "work"}, release], reviewer, limits=limits)
+        self.assertEqual([entry["id"] for entry in report["active"]], ["review"])
+        self.assert_budget([], reviewer, limits={"max_active": 0, "max_depth": 1}, reason="active_limit")
+
+    def test_reservations_reject_overlapping_writes_but_allow_disjoint_work_and_review(self):
+        events = [self.reservation("first", writes=(self.source,))]
+        for path in (self.source, self.source / "main.py", self.work):
+            with self.subTest(path=path):
+                self.assert_budget(events, self.reservation("second", writes=(path,)), reason="write_overlap")
+        for path in (self.work / "source-extra", self.work / "tests"):
+            with self.subTest(path=path):
+                self.assert_budget(events, self.reservation("second", writes=(path,)))
+        self.assert_budget(events, self.reservation("review", role="reviewer"))
+
+    def test_role_and_ancestor_permissions_are_required_for_both_launch_modes(self):
+        self.assert_budget([], self.reservation("review", role="reviewer", writes=(self.source,)), reason="scope_escalation")
+        self.assert_budget([], self.reservation("unprotected", scope_enforced=False), reason="scope_not_enforced")
+        self.assert_budget([], self.reservation("outside", read_paths=[str(self.root)]), reason="scope_escalation")
+        first = self.reservation("first", writes=(self.source,))
+        started = {"type": "start", "id": "first"}
+        for mode in ("direct", "proxy"):
+            with self.subTest(mode=mode):
+                grandchild = self.reservation(
+                    "second", parent="first", mode=mode, writes=(self.source / "main.py",), parent_write_paused=True,
+                )
+                self.assert_budget([first, started], grandchild)
+                self.assert_budget([first, started], grandchild | {"parent_write_paused": False}, reason="parent_write_not_paused")
+                self.assert_budget([first, started], grandchild | {
+                    "write_paths": [str(self.work / "unassigned.py")],
+                }, reason="scope_escalation")
+                self.assert_budget([self.reservation("first"), started], grandchild, reason="scope_escalation")
+                self.assert_budget([self.reservation("first", role="analyst"), started], grandchild, reason="parent_role")
+                self.assert_budget([first], grandchild, reason="parent_unavailable")
+
+    def test_stopping_and_unconfirmed_termination_retain_reservation_until_release(self):
+        events = [self.reservation("first", writes=(self.source,)), {"type": "start", "id": "first"}]
+        report = self.assert_budget(events, {"type": "stop", "id": "first"})
+        self.assertEqual([(row["id"], row["status"]) for row in report["active"]], [("first", "stopping")])
+        events.append({"type": "stop", "id": "first"})
+        release = {"type": "release", "id": "first", "confirmed": False, "outcome": "unfinished"}
+        self.assert_budget(events, release, reason="termination_unconfirmed")
+        other = self.reservation("other", writes=(self.source / "main.py",))
+        self.assert_budget(events, other, reason="write_overlap")
+        report = self.assert_budget(events)
+        self.assertEqual([row["id"] for row in report["active"]], ["first"])
+
+        events.append(release | {"confirmed": True})
+        report = self.assert_budget(events)
+        self.assertEqual(report["active"], [])
+        self.assertEqual(report["unfinished"], ["first"])
+        self.assert_budget(events, other)
+
+    def test_failed_assignment_resumes_once_under_the_same_or_narrower_scope(self):
+        failed = self.reservation("failed", writes=(self.source,))
+        released = {"type": "release", "id": "failed", "confirmed": True, "outcome": "unfinished"}
+        events = [failed, {"type": "start", "id": "failed"}, released]
+        resume = self.reservation("resumed", writes=(self.source / "main.py",), resumes="failed")
+        report = self.assert_budget(events, resume)
+        self.assertEqual([row["id"] for row in report["active"]], ["resumed"])
+        self.assertEqual(report["unfinished"], [])
+        self.assert_budget(events, resume | {"write_paths": [str(self.work)]}, reason="scope_escalation")
+        report = self.assert_budget(events + [resume])
+        self.assertEqual([row["id"] for row in report["active"]], ["resumed"])
+        self.assertEqual(report["unfinished"], [])
+
+    def test_parent_resume_preserves_the_scope_of_unfinished_children(self):
+        child_path = self.source / "a"
+        child = self.reservation("child", parent="parent", writes=(child_path,), parent_write_paused=True)
+        events = [
+            self.reservation("parent", writes=(self.source,)),
+            {"type": "start", "id": "parent"},
+            child,
+            {"type": "start", "id": "child"},
+            {"type": "release", "id": "child", "confirmed": True, "outcome": "unfinished"},
+            {"type": "release", "id": "parent", "confirmed": True, "outcome": "unfinished"},
+        ]
+        excluded = self.reservation("new-parent", writes=(self.source / "b",), resumes="parent")
+        report = self.assert_budget(events, excluded, reason="unfinished_child_scope")
+        self.assertEqual(report["revision"], len(events))
+        self.assertEqual(report["active"], [])
+        self.assertCountEqual(report["unfinished"], ["child", "parent"])
+
+        included = self.reservation("new-parent", writes=(child_path,), resumes="parent")
+        report = self.assert_budget(events, included)
+        self.assertEqual(report["unfinished"], ["child"])
+        events.extend((included, {"type": "start", "id": "new-parent"}))
+        resumed_child = self.reservation(
+            "new-child", parent="new-parent", writes=(child_path,), parent_write_paused=True, resumes="child",
+        )
+        report = self.assert_budget(events, resumed_child)
+        self.assertEqual(report["unfinished"], [])
+        events.extend((
+            resumed_child,
+            {"type": "start", "id": "new-child"},
+            {"type": "release", "id": "new-child", "confirmed": True, "outcome": "finished"},
+        ))
+        finished = {"type": "release", "id": "new-parent", "confirmed": True, "outcome": "finished"}
+        report = self.assert_budget(events, finished)
+        self.assertEqual(report["active"], [])
+        self.assertEqual(report["unfinished"], [])
+
+    def test_stopping_parent_cannot_start_more_subtasks(self):
+        events = [self.reservation("parent"), {"type": "start", "id": "parent"}]
+        grandchild = self.reservation("child", parent="parent", mode="proxy", parent_write_paused=True)
+        stopped = {"type": "stop", "id": "parent"}
+        self.assert_budget(events + [stopped], grandchild, reason="parent_unavailable")
+        report = self.assert_budget(events + [grandchild], stopped)
+        self.assertEqual({row["id"] for row in report["active"]}, {"parent", "child"})
+
+    def test_invalid_payload_and_stale_or_impossible_history_fail_closed(self):
+        valid = json.dumps(self.payload([]))
+        malformed = {
+            "EOF": "", "empty object": "{}", "wrong root type": "[]", "truncated": valid[:-1],
+            "duplicate key": valid[:-1] + ', "expected_revision": 0}',
+            "boolean revision": json.dumps(self.payload([], expected_revision=True)),
+            "negative limit": json.dumps(self.payload([], limits={"max_active": 3, "max_depth": -1})),
+            "noncanonical path": json.dumps(self.payload([], self.reservation(
+                "work", writes=(self.source / ".." / "unassigned.py",),
+            ))),
+        }
+        for case, payload in malformed.items():
+            with self.subTest(case=case):
+                result = self.run_budget(payload)
+                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, "")
+                self.assertIn("invalid_budget_input", result.stderr)
+
+        worker = self.reservation("work")
+        self.assert_budget([worker], expected_revision=0, reason="stale_revision")
+        self.assert_budget([worker], worker, reason="duplicate_assignment")
+        self.assert_budget([worker, worker], reason="invalid_history")
+        self.assert_budget([{"type": "start", "id": "unknown"}], reason="invalid_history")
 
 
 class DelegationUsage(unittest.TestCase):
@@ -1095,6 +1343,31 @@ class PluginCLI(unittest.TestCase):
             (row["agent"], row["model"], row["reasoning_effort"], row["error"]),
             ("/root", "fixture-model", "high", None),
         )
+
+    def test_installed_budget_uses_the_bundled_entrypoint(self):
+        installed = self.register_and_install()
+        instructions = (installed / BUDGET_POLICY).read_text(encoding="utf-8")
+        self.assertIn(f'python3 -I "$plugin_dir/{BUDGET_SCRIPT.as_posix()}"', instructions)
+        shadow = self.work / BUDGET_SCRIPT
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text("raise SystemExit('wrong budget.py')\n", encoding="utf-8")
+        scope = {"permissions": ["read"], "read_paths": [str(self.work)], "write_paths": []}
+        payload = {
+            "limits": {"max_active": 3, "max_depth": 2}, "root": scope, "expected_revision": 0, "events": [],
+            "next_event": scope | {
+                "type": "reserve", "id": "review", "parent": "root", "role": "reviewer", "mode": "direct",
+                "scope_enforced": True,
+            },
+        }
+        result = subprocess.run(
+            [sys.executable, "-I", str(installed / BUDGET_SCRIPT)], input=json.dumps(payload),
+            cwd=self.work, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        report = json.loads(result.stdout)
+        self.assertIs(report["allowed"], True)
+        entry, = report["active"]
+        self.assertEqual((entry["id"], entry["status"]), ("review", "reserved"))
 
     def write_legacy_package(self):
         # 同じプラグインIDと旧パスの検証に必要な最小限のローカル配布物を作る。

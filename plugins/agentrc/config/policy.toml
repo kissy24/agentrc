@@ -1,6 +1,6 @@
 [limits]
 max_active = 3
-max_depth = 1
+max_depth = 2
 
 [roles.analyst]
 tier = "T1"
