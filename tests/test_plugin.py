@@ -43,7 +43,7 @@ EVIDENCE_POLICY = Path("harness/evidence.md")
 METHODS = SWARM.parent / "methods.md"
 TASK_METHODS = {
     name: SWARM.parent / f"{name}.md"
-    for name in ("feature", "debug", "refactor", "testing", "review", "security")
+    for name in ("feature", "debug", "refactor", "testing", "review", "security", "design", "performance", "migration")
 }
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, EVIDENCE_POLICY, METHODS)
@@ -621,7 +621,7 @@ class PluginPackage(unittest.TestCase):
 
     def test_technical_methods_preserve_existing_checks(self):
         checks = {
-            METHODS: (("仮説", "原因", "再現"), ("代替案", "復旧")),
+            METHODS: (("仮説", "原因", "再現"),),
             TASK_METHODS["testing"]: (("正常", "境界", "異常"), ("修正前", "再現", "修正後")),
             TASK_METHODS["review"]: (("差分", "証拠", "直接確認"),),
             TASK_METHODS["security"]: (("認証", "認可", "データ保全"),),
@@ -653,6 +653,9 @@ class PluginPackage(unittest.TestCase):
             "testing": (r"実装[^。\n]{0,12}を見る前", r"期待(?:値|結果)", r"未確認|未実行"),
             "review": (r"再現(?:条件|手順)|成立条件", r"影響", r"再確認", r"未確認|限界|確認できなかった"),
             "security": (r"信頼境界", r"復旧", r"再開前|再開条件", r"残存リスク|未確認"),
+            "design": (r"代替案", r"復旧|復元|切り戻し", r"同じ|共通", r"判断軸|評価軸|基準", r"比較"),
+            "performance": (r"変更前後|変更前.*変更後|前後", r"同じ|同一|揃え", r"反復|複数回", r"ばらつき"),
+            "migration": (r"隔離", r"失敗|中断", r"復旧|復元", r"再実行", r"旧環境.*解除|旧環境.*削除"),
         }
         for name, terms in checks.items():
             with self.subTest(method=name):
@@ -2293,6 +2296,7 @@ class PluginCLI(unittest.TestCase):
 
         package = self.source / PLUGIN
         new_package = self.root / "new package"
+        old_package = self.root / "old package"
         package.rename(new_package)
         self.write_legacy_package()
         previous = self.register_and_install()
@@ -2303,7 +2307,39 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), {"agentrc:docslim"})
         assert_assets_preserved("install legacy layout")
 
-        shutil.rmtree(package)
+        saved_config = config.read_bytes()
+        package.rename(old_package)
+        new_package.rename(package)
+        interrupted = self.install_plugin()
+        self.assertNotEqual(interrupted, previous)
+        # 模擬移行では設定の変更後、確認と旧環境の解除に進む前に中断する。
+        candidate_config = config.read_text(encoding="utf-8").replace("fixture-model", "candidate-model")
+        config.write_text(candidate_config, encoding="utf-8")
+        self.assertEqual(tomllib.loads(config.read_text(encoding="utf-8"))["model"], "candidate-model")
+        self.assertEqual(read_json(old_package / MANIFEST)["version"], LEGACY_VERSION)
+
+        config.write_bytes(saved_config)
+        self.assertEqual(config.read_bytes(), saved_config)
+        package.rename(new_package)
+        old_package.rename(package)
+        restored = self.install_plugin()
+        self.assertEqual(read_json(restored / MANIFEST)["version"], LEGACY_VERSION)
+        self.assertEqual((restored / DOCSLIM).read_bytes(), (package / DOCSLIM).read_bytes())
+        prompt = self.invoke("debug", "prompt-input", "READMEを整理してください。")
+        self.assertEqual(self.visible_plugin_skills(prompt), {"agentrc:docslim"})
+        legacy_ref = f"agentrc/{LEGACY_VERSION}/{DOCSLIM.as_posix()}"
+        reference_line = re.compile(rf"(?m)^- agentrc:docslim: \(file: [^\n]+/{re.escape(legacy_ref)}\)$")
+        self.assertTrue(
+            any(
+                reference_line.search(content.get("text", ""))
+                for item in prompt if item.get("type") == "message"
+                for content in item.get("content", [])
+            ),
+            "README向けのプロンプトに旧版のdocslimへの参照がありません",
+        )
+        assert_assets_preserved("restore after interruption")
+
+        package.rename(old_package)
         new_package.rename(package)
         installed = self.install_plugin()
         self.assertNotEqual(installed, previous)
