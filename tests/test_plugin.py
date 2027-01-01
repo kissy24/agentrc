@@ -41,7 +41,10 @@ REVIEW_POLICY = Path("harness/review-policy.md")
 BUDGET_POLICY = Path("harness/budget.md")
 EVIDENCE_POLICY = Path("harness/evidence.md")
 METHODS = SWARM.parent / "methods.md"
-TASK_METHODS = {name: SWARM.parent / f"{name}.md" for name in ("feature", "debug", "refactor")}
+TASK_METHODS = {
+    name: SWARM.parent / f"{name}.md"
+    for name in ("feature", "debug", "refactor", "testing", "review", "security")
+}
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, EVIDENCE_POLICY, METHODS)
 SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values(), *TASK_METHODS.values()}
@@ -290,6 +293,143 @@ class TaskMethodScenarios(unittest.TestCase):
                 self.assertEqual(normalize_tags_refactor_start(tags, max_tags=2), ["a", "b"])
 
 
+def reserve(available, count, *, reject_exact_stock):
+    if type(count) is not int or count < 1 or count > available:
+        raise ValueError("invalid count")
+    if reject_exact_stock and count == available:
+        raise ValueError("invalid count")
+    return available - count
+
+
+def apply_proposal(target, *, verified, restore_works, skip_restore, readback_works=True):
+    state = {"A": "old", "B": "unchanged"}
+    if target != "A":
+        return "denied", state
+    old = state["A"]
+    state["A"] = "new"
+    if verified:
+        return "ok", state
+    if not skip_restore:
+        if not restore_works:
+            return "stopped", state
+        state["A"] = old
+        if not readback_works:
+            return "stopped", state
+    return "failed_restored", state
+
+
+def score_review(known_defects, findings):
+    if findings is None:
+        return None
+    findings = set(findings)
+    detected = len(findings & known_defects)
+    false_findings = len(findings - known_defects)
+    return {
+        "detected": detected,
+        "known_defects": len(known_defects),
+        "false_findings": false_findings,
+        "findings": len(findings),
+        "detection_rate": detected / len(known_defects) if known_defects else None,
+        "false_finding_rate": false_findings / len(findings) if findings else None,
+    }
+
+
+class VerificationMethodScenarios(unittest.TestCase):
+    # The public contracts and expected values were fixed before reviewing either variant.
+    def test_reservation_boundary_distinguishes_the_bug_from_the_normal_variant(self):
+        for reject_exact_stock in (False, True):
+            with self.subTest(reject_exact_stock=reject_exact_stock):
+                self.assertEqual(reserve(3, 1, reject_exact_stock=reject_exact_stock), 2)
+                for available, count in ((3, 0), (3, 4), (0, 1), (3, -1), (3, "1"), (3, True)):
+                    with self.subTest(available=available, count=count):
+                        with self.assertRaises(ValueError):
+                            reserve(available, count, reject_exact_stock=reject_exact_stock)
+        for available in (1, 3):
+            with self.subTest(available=available):
+                self.assertEqual(reserve(available, available, reject_exact_stock=False), 0)
+                with self.assertRaises(ValueError):
+                    reserve(available, available, reject_exact_stock=True)
+
+    def test_update_verifies_scope_and_distinguishes_missing_recovery(self):
+        old = {"A": "old", "B": "unchanged"}
+        updated = {"A": "new", "B": "unchanged"}
+        for skip_restore in (False, True):
+            with self.subTest(skip_restore=skip_restore):
+                self.assertEqual(
+                    apply_proposal("B", verified=True, restore_works=True, skip_restore=skip_restore), ("denied", old),
+                )
+                self.assertEqual(
+                    apply_proposal("A", verified=True, restore_works=True, skip_restore=skip_restore), ("ok", updated),
+                )
+        self.assertEqual(
+            apply_proposal("A", verified=False, restore_works=True, skip_restore=False), ("failed_restored", old),
+        )
+        self.assertEqual(
+            apply_proposal("A", verified=False, restore_works=True, skip_restore=True), ("failed_restored", updated),
+        )
+        self.assertEqual(
+            apply_proposal("A", verified=False, restore_works=False, skip_restore=False), ("stopped", updated),
+        )
+        self.assertEqual(
+            apply_proposal("A", verified=False, restore_works=True, skip_restore=False, readback_works=False),
+            ("stopped", old),
+        )
+
+    def test_review_scoring_distinguishes_duplicates_misses_and_false_findings(self):
+        stock = "exact-stock-rejected"
+        recovery = "restore-omitted"
+        false_finding = "zero-count-accepted"
+        self.assertEqual(
+            score_review({stock, recovery}, [stock, stock, false_finding, false_finding]),
+            {
+                "detected": 1, "known_defects": 2, "false_findings": 1, "findings": 2,
+                "detection_rate": 0.5, "false_finding_rate": 0.5,
+            },
+        )
+
+    def test_review_scoring_distinguishes_a_clean_review_from_an_unmeasured_one(self):
+        clean = score_review(set(), [])
+        self.assertIsNone(clean["detection_rate"])
+        self.assertIsNone(clean["false_finding_rate"])
+        self.assertEqual(clean["false_findings"], 0)
+        false_alarm = score_review(set(), ["zero-count-accepted"])
+        self.assertIsNone(false_alarm["detection_rate"])
+        self.assertEqual(false_alarm["false_finding_rate"], 1.0)
+        self.assertEqual(false_alarm["false_findings"], 1)
+        missed = score_review({"exact-stock-rejected"}, [])
+        self.assertEqual(missed["detection_rate"], 0.0)
+        self.assertIsNone(missed["false_finding_rate"])
+        self.assertIsNone(score_review({"exact-stock-rejected"}, None))
+
+    def test_blind_review_observations_score_against_the_fixed_answer_key(self):
+        # The independent reviewers received the two variants without defect labels.
+        # R1 checked 40 inputs per variant in memory, finding that (1, 1) raised
+        # ValueError and blocked the last withdrawal in A. R1 found no defect in B.
+        # S2 inspected both variants statically. It found no defect in A and reported
+        # SEC-35-01 in B: a failed verification reported recovery without restoring
+        # or reading back A. S2 checked rejection outside A and required stopping
+        # when recovery could not be confirmed. No real settings were exercised.
+        answer_key = {
+            "R1-A": {"exact-stock-rejected"}, "R1-B": set(),
+            "S2-A": set(), "S2-B": {"restore-omitted"},
+        }
+        findings = {
+            "R1-A": ["exact-stock-rejected"], "R1-B": [],
+            "S2-A": [], "S2-B": ["restore-omitted"],
+        }
+        for label, known_defects in answer_key.items():
+            with self.subTest(label=label):
+                score = score_review(known_defects, findings[label])
+                expected_count = len(known_defects)
+                expected_detection = 1.0 if known_defects else None
+                expected_false_rate = 0.0 if known_defects else None
+                self.assertEqual(score, {
+                    "detected": expected_count, "known_defects": expected_count,
+                    "false_findings": 0, "findings": expected_count,
+                    "detection_rate": expected_detection, "false_finding_rate": expected_false_rate,
+                })
+
+
 class PluginPackage(unittest.TestCase):
     def assert_policy_paragraph(self, paragraphs, *terms):
         self.assertTrue(
@@ -480,16 +620,17 @@ class PluginPackage(unittest.TestCase):
                     self.assertRegex(instructions, "読み取り専用|(?:ファイル|成果物)の?変更[^。\n]*行わない")
 
     def test_technical_methods_preserve_existing_checks(self):
-        paragraphs = policy_paragraphs(read_package_text(METHODS))
-        for terms in (
-            ("仮説", "原因", "再現"),
-            ("代替案", "復旧"),
-            ("実装案を見る前", "期待結果", "境界値", "既存動作", "再現"),
-            ("差分", "検証の証拠", "直接確認"),
-            ("認証", "認可", "データ保全"),
-        ):
-            with self.subTest(terms=terms):
-                self.assert_policy_paragraph(paragraphs, *terms)
+        checks = {
+            METHODS: (("仮説", "原因", "再現"), ("代替案", "復旧")),
+            TASK_METHODS["testing"]: (("正常", "境界", "異常"), ("修正前", "再現", "修正後")),
+            TASK_METHODS["review"]: (("差分", "証拠", "直接確認"),),
+            TASK_METHODS["security"]: (("認証", "認可", "データ保全"),),
+        }
+        for document, paragraphs_to_check in checks.items():
+            paragraphs = policy_paragraphs(read_package_text(document))
+            for terms in paragraphs_to_check:
+                with self.subTest(document=document, terms=terms):
+                    self.assert_policy_paragraph(paragraphs, *terms)
 
     def test_parent_and_implementer_can_select_only_the_relevant_task_methods(self):
         instructions = read_package_text(ORCHESTRATE)
@@ -509,6 +650,9 @@ class PluginPackage(unittest.TestCase):
             "feature": (r"受け入れ条件", r"(?:小さな|小さい|独立した).{0,12}単位|検証可能な単位"),
             "debug": (r"再現", r"仮説", r"切り分け|反証", r"回帰|再試験"),
             "refactor": (r"既存|変更前", r"観測|挙動|動作", r"差分", r"変更後|前後"),
+            "testing": (r"実装[^。\n]{0,12}を見る前", r"期待(?:値|結果)", r"未確認|未実行"),
+            "review": (r"再現(?:条件|手順)|成立条件", r"影響", r"再確認", r"未確認|限界|確認できなかった"),
+            "security": (r"信頼境界", r"復旧", r"再開前|再開条件", r"残存リスク|未確認"),
         }
         for name, terms in checks.items():
             with self.subTest(method=name):

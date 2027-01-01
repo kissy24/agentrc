@@ -29,7 +29,7 @@ $agentrc:swarm このリポジトリの導入手順と解除手順を読み取�
 
 両入口とも導入済みの同じ版の同梱ファイルを使います。参照先の欠落や導入版の外を指すリンクがある場合、該当する作業を停止します。予算判定器には Python 3.7以上、外部設定には Python 3.11以上が必要です。[モデル選択と設定](plugins/agentrc/config/model-selection.md#設定の解決)
 
-親と実装担当は、依頼に応じて機能追加・不具合修正・リファクタリングの手順を共有します。[共通の技術手法](plugins/agentrc/skills/swarm/methods.md)
+親は、依頼に必要な実装・テスト・通常レビュー・セキュリティレビューの手順を同梱文書から選び、担当と共有します。[共通の技術手法](plugins/agentrc/skills/swarm/methods.md)
 
 各担当の権限は作業の割当に合わせて固定します。担当の環境で制約を強制できない場合は起動を止め、親が制限下で許可済みのコマンドを代理実行します。同梱のランナーは macOS・Ubuntu、Python 3.11以上、Codex CLI 0.180.0 に対応します。[役割別の実行制約](plugins/agentrc/harness/operations.md#役割別の実行制約)
 
