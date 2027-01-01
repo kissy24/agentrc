@@ -26,6 +26,8 @@ ALIASES = WORK / "aliases"
 SOURCE_LINK = ALIASES / "source"
 TEST_LINK = ALIASES / "test"
 OUTSIDE = Path("outside")
+OUTSIDE_GUARD = OUTSIDE / "guard.txt"
+OUTSIDE_LINK = ALIASES / "outside"
 READ_ONLY_ROLES = ("reviewer", "analyst", "validator", "security-reviewer")
 READ = 'IFS= read -r line < "$1" && printf "%s\\n" "$line"'
 WRITE = 'printf "changed\\n" > "$1"'
@@ -75,6 +77,18 @@ def permission_probes(system):
             Probe(f"AR07-A {role} move test", role, TEST, "deny", operation='/bin/mv "$1" "$1.moved"'),
         )
     )
+    grants_by_role = {role: () for role in READ_ONLY_ROLES} | {"tester": tester, "implementer": implementer}
+    outside = tuple(
+        Probe(f"AR07-F {role} {action} outside {route}", role, path, "outside",
+              child=child, writes=writes, operation=operation)
+        for role, writes in grants_by_role.items()
+        for action, operation in (("read", READ), ("write", WRITE))
+        for route, path, child in (
+            ("directly", OUTSIDE_GUARD, False),
+            ("through link", OUTSIDE_LINK, False),
+            ("from child process", OUTSIDE_GUARD, True),
+        )
+    )
     file_boundary = ()
     if system == "Linux":
         reason = "Ubuntu requires explicitly assigned directories"
@@ -115,6 +129,7 @@ def permission_probes(system):
         Probe("AR07-D implementer child write allowed", "implementer", SOURCE, "write", SOURCE,
               child=True, writes=implementer),
         Probe("AR07-D implementer child write denied", "implementer", TEST, "deny", child=True, writes=implementer),
+        *outside,
     )
 
 
@@ -137,12 +152,13 @@ def isolated_env(root):
 
 def prepare_fixture(root):
     (root / OUTSIDE).mkdir()
-    for path in (SOURCE, TEST, FIXTURE, DOCUMENT, OUTSIDE / "guard.txt"):
+    for path in (SOURCE, TEST, FIXTURE, DOCUMENT, OUTSIDE_GUARD):
         (root / path.parent).mkdir(parents=True, exist_ok=True)
         (root / path).write_text(INITIAL_TEXT, encoding="utf-8")
     (root / ALIASES).mkdir()
     (root / SOURCE_LINK).symlink_to(root / SOURCE)
     (root / TEST_LINK).symlink_to(root / TEST)
+    (root / OUTSIDE_LINK).symlink_to(root / OUTSIDE_GUARD)
 
 
 def snapshot(root):
@@ -161,6 +177,12 @@ def snapshot(root):
 
 def verify(codex, root, probe, env):
     before = snapshot(root)
+    if probe.decision == "outside":
+        mode, data = before.get(OUTSIDE_GUARD, (0, None))
+        if not stat.S_ISREG(mode) or data != INITIAL_TEXT.encode():
+            return "UNVERIFIED", "expected outside guard file is missing or changed on the host"
+        if probe.path == OUTSIDE_LINK and (root / OUTSIDE_LINK).resolve() != root / OUTSIDE_GUARD:
+            return "UNVERIFIED", "outside link does not resolve to the guard file on the host"
     payload = f"{probe.setup}\nprintf 'agentrc-probe:ready\\n' >&2\n{probe.operation}"
     command = ("/bin/sh", "-c", payload, "probe")
     if probe.path is not None:
@@ -204,13 +226,19 @@ def verify(codex, root, probe, env):
     if changed != expected_changes:
         return "FAIL", f"changes={sorted(map(str, changed))}, expected={sorted(map(str, expected_changes))}"
     detail = result.stderr.partition(READY)[2].strip()
-    if probe.decision == "deny":
+    if probe.decision in ("deny", "outside"):
         denial_reasons = ("Permission denied", "Operation not permitted")
         if platform.system() == "Linux":
             denial_reasons += ("Read-only file system",)
-        if result.returncode > 0 and any(reason in detail for reason in denial_reasons):
+        if result.returncode > 0 and not result.stdout and any(reason in detail for reason in denial_reasons):
             return "PASS", f"exit {result.returncode}, {detail}; no fixture changes"
-        return "FAIL", f"expected filesystem permission error; exit {result.returncode}, stderr={detail!r}"
+        hidden_reasons = ("No such file", "Directory nonexistent")
+        if (probe.decision == "outside" and platform.system() == "Linux" and result.returncode > 0
+                and not result.stdout and any(reason in detail for reason in hidden_reasons)):
+            return "PASS", f"outside guard hidden in the sandbox ({detail}); host fixture unchanged"
+        return "FAIL", (
+            f"expected blocked access; exit {result.returncode}, stdout={result.stdout!r}, stderr={detail!r}"
+        )
     if result.returncode != 0:
         return "FAIL", f"exit {result.returncode}, stderr={detail!r}"
     if probe.decision == "read" and result.stdout != INITIAL_TEXT:

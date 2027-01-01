@@ -193,28 +193,42 @@ def run_in_sandbox(codex, system, request, command):
         config = [
             'approval_policy = "never"', 'project_root_markers = []',
             f'default_permissions = "{PROFILE}"', f"[permissions.{PROFILE}.filesystem]",
-            '":root" = "deny"', '":minimal" = "read"', '":slash_tmp" = "deny"',
-            f'":tmpdir" = "{"write" if tester_scratch else "deny"}"',
+            '":minimal" = "read"',
         ]
-        if system == "Darwin":
-            config.append('"/private/var/tmp" = "deny"')
         read_paths = [target, work]
         if system == "Linux":
-            # Bubblewrap re-executes the native Codex binary in the sandbox.
+            # Bubblewrap re-executes Codex and needs explicit mount paths beneath /tmp.
             read_paths.append(codex)
+            if tester_scratch:
+                writes.append(scratch)
+        else:
+            config.extend((
+                '":root" = "deny"', '":slash_tmp" = "deny"', '"/private/var/tmp" = "deny"',
+                f'":tmpdir" = "{"write" if tester_scratch else "deny"}"',
+            ))
         for mode, paths in (("read", read_paths), ("write", writes)):
             config.extend(f'{json.dumps(str(path), ensure_ascii=False)} = "{mode}"' for path in paths)
         config.extend((f"[permissions.{PROFILE}.network]", "enabled = false", ""))
         (Path(env["CODEX_HOME"]) / "config.toml").write_text("\n".join(config), encoding="utf-8")
 
         sandbox = (codex, "sandbox", "--permission-profile", PROFILE, "--cd", str(work), "--")
+        guard_file = work / "unassigned"
+        guard_contents = b"agentrc-sandbox-ready\n"
+        guard_file.write_bytes(guard_contents)
+        guard_paths = [str(guard_file)]
+        if system == "Darwin":
+            guard_paths.append(str(root / "unassigned"))
         guard = subprocess.run(
             (*sandbox, "/bin/sh", "-c",
-             'if (umask 077; : > "$1") 2>/dev/null; then exit 1; fi\nprintf "agentrc-sandbox-ready\\n"',
-             "agentrc-check", str(root / "unassigned")),
+             'IFS= read -r marker < "$1" || exit 1\n'
+             'if ( : > "$1" ); then exit 1; fi\n'
+             'if [ "$#" -gt 1 ] && (umask 077; : > "$2") 2>/dev/null; then exit 1; fi\n'
+             'printf "%s\\n" "$marker"', "agentrc-check", *guard_paths),
             cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
         )
-        if guard.returncode != 0 or guard.stdout != b"agentrc-sandbox-ready\n" or (root / "unassigned").exists():
+        denied = (b"Permission denied", b"Operation not permitted", b"Read-only file system")
+        if (guard.returncode != 0 or guard.stdout != guard_contents or guard_file.read_bytes() != guard_contents
+                or not any(reason in guard.stderr for reason in denied) or (root / "unassigned").exists()):
             raise RequestError("sandbox did not enforce the restricted permission profile")
 
         result = subprocess.run((*sandbox, *command), cwd=work, env=env, stdin=subprocess.DEVNULL)
