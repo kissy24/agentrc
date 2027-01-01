@@ -1,6 +1,7 @@
 """プラグインの配布物と、隔離先でのCodex CLIによる導入を検証する。"""
 
 from contextlib import closing
+import inspect
 import json
 import os
 from pathlib import Path
@@ -40,9 +41,10 @@ REVIEW_POLICY = Path("harness/review-policy.md")
 BUDGET_POLICY = Path("harness/budget.md")
 EVIDENCE_POLICY = Path("harness/evidence.md")
 METHODS = SWARM.parent / "methods.md"
+TASK_METHODS = {name: SWARM.parent / f"{name}.md" for name in ("feature", "debug", "refactor")}
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, BUDGET_POLICY, EVIDENCE_POLICY, METHODS)
-SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values()}
+SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values(), *TASK_METHODS.values()}
 USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
 ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
@@ -99,6 +101,193 @@ def permissions_request(script, payload, marker, *, cwd, env, codex=None):
          'printf launched > "$1"', "fixture", str(marker)],
         input=payload, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
+
+
+def normalize_tags_feature_start(tags):
+    result = []
+    for tag in tags:
+        normalized = tag.strip().lower()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def normalize_tags_debug_start(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+    result = []
+    for tag in tags if max_tags is None else tags[:max_tags]:
+        normalized = tag.strip().lower()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def normalize_tags_refactor_start(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+    result = []
+    for tag in tags:
+        normalized = tag.strip().lower()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result if max_tags is None else result[:max_tags]
+
+
+def normalize_tags_direct_feature(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+    result = []
+    for tag in tags:
+        if max_tags is not None and len(result) >= max_tags:
+            break
+        normalized = tag.strip().lower()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def normalize_tags_direct_refactor(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+    normalized = (tag.strip().lower() for tag in tags)
+    result = list(dict.fromkeys(tag for tag in normalized if tag))
+    return result if max_tags is None else result[:max_tags]
+
+
+def normalize_tags_delegated_feature(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+    result = []
+    for tag in tags:
+        normalized = tag.strip().lower()
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result[:max_tags]
+
+
+def normalize_tags_delegated_refactor(tags, *, max_tags=None):
+    if max_tags is not None and max_tags < 0:
+        raise ValueError("max_tags must be nonnegative")
+
+    result = []
+    for tag in tags:
+        normalized = tag.strip().lower()
+        if not normalized or normalized in result:
+            continue
+        result.append(normalized)
+    return result[:max_tags]
+
+
+class TaskMethodScenarios(unittest.TestCase):
+    # The expected observations were fixed from the synthetic task requirements.
+    tags = (" A ", "", "a", "B")
+    cases = {
+        "regular": (tags, {}, ["a", "b"]),
+        "empty": ((), {}, []),
+        "zero": (tags, {"max_tags": 0}, []),
+        "one": (tags, {"max_tags": 1}, ["a"]),
+        "negative": (tags, {"max_tags": -1}, ValueError),
+        "repro": ((" A ", "a", "B"), {"max_tags": 2}, ["a", "b"]),
+        "control": ((" A ", "B"), {"max_tags": 2}, ["a", "b"]),
+    }
+    baselines = {
+        "feature": normalize_tags_feature_start,
+        "debug": normalize_tags_debug_start,
+        "refactor": normalize_tags_refactor_start,
+    }
+    evidence_cases = {
+        "feature": (("regular", "empty"), ("regular", "empty", "zero", "one", "negative")),
+        "debug": (("repro", "control"), ("repro", "control", "zero", "regular")),
+        "refactor": (tuple(cases), tuple(cases)),
+    }
+    # Both Python 3.14 -I trials reported these outputs after the change.
+    observed_after = {
+        "regular": ["a", "b"], "empty": [], "zero": [], "one": ["a"], "negative": ValueError,
+        "repro": ["a", "b"], "control": ["a", "b"],
+    }
+    observed_before = {
+        "feature": {"regular": ["a", "b"], "empty": []},
+        "debug": {**observed_after, "repro": ["a"]},
+        "refactor": observed_after,
+    }
+    # Both debug solutions matched the original refactor fixture.
+    trials = {
+        ("Direct", "feature"): normalize_tags_direct_feature,
+        ("Direct", "debug"): normalize_tags_refactor_start,
+        ("Direct", "refactor"): normalize_tags_direct_refactor,
+        ("Delegate", "feature"): normalize_tags_delegated_feature,
+        ("Delegate", "debug"): normalize_tags_refactor_start,
+        ("Delegate", "refactor"): normalize_tags_delegated_refactor,
+    }
+
+    def observe(self, solution, case):
+        tags, kwargs, _ = self.cases[case]
+        try:
+            return solution(list(tags), **kwargs)
+        except (TypeError, ValueError) as exc:
+            return type(exc)
+
+    def test_feature_starts_with_the_existing_behavior(self):
+        start = self.baselines["feature"]
+        for case in ("regular", "empty"):
+            with self.subTest(case=case):
+                self.assertEqual(self.observe(start, case), self.cases[case][2])
+        self.assertIs(self.observe(start, "zero"), TypeError)
+
+    def test_debug_starts_with_a_reproducible_failure_and_passing_control(self):
+        start = self.baselines["debug"]
+        self.assertEqual(self.observe(start, "repro"), ["a"])
+        self.assertNotEqual(self.observe(start, "repro"), self.cases["repro"][2])
+        self.assertEqual(self.observe(start, "control"), self.cases["control"][2])
+
+    def test_refactor_starts_with_the_full_observable_contract(self):
+        start = self.baselines["refactor"]
+        for case, (_, _, expected) in self.cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.observe(start, case), expected)
+
+    def assert_trial_observations(self, method, solution, before, after):
+        before_cases, after_cases = self.evidence_cases[method]
+        for source, reported, required in (
+            (self.baselines[method], before, before_cases),
+            (solution, after, after_cases),
+        ):
+            self.assertLessEqual(set(required), set(reported))
+            for case, observed in reported.items():
+                self.assertEqual(self.observe(source, case), observed, case)
+
+    def assert_trial_artifact(self, solution):
+        max_tags = inspect.signature(solution).parameters["max_tags"]
+        self.assertIs(max_tags.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(max_tags.default)
+        for case, (_, _, expected) in self.cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.observe(solution, case), expected)
+
+    def test_direct_and_delegated_artifacts_satisfy_the_fixed_contract(self):
+        for (strategy, method), solution in self.trials.items():
+            with self.subTest(strategy=strategy, method=method):
+                self.assert_trial_artifact(solution)
+
+    def test_direct_and_delegated_evidence_replays_the_recorded_observations(self):
+        for (strategy, method), solution in self.trials.items():
+            with self.subTest(strategy=strategy, method=method):
+                before = self.observed_before[method]
+                self.assert_trial_observations(method, solution, before, self.observed_after)
+                if method == "refactor":
+                    baseline = self.baselines[method]
+                    self.assertEqual(inspect.signature(baseline), inspect.signature(solution))
+                    for source in (baseline, solution):
+                        with self.assertRaisesRegex(ValueError, "^max_tags must be nonnegative$"):
+                            source(list(self.tags), max_tags=-1)
+
+    def test_direct_debug_hypothesis_distinguishes_the_first_two_inputs(self):
+        for second_tag, observed in (("a", ["a"]), ("B", ["a", "b"]), ("", ["a"])):
+            with self.subTest(second_tag=second_tag):
+                tags = [" A ", second_tag, "B"]
+                self.assertEqual(normalize_tags_debug_start(tags, max_tags=2), observed)
+                self.assertEqual(normalize_tags_refactor_start(tags, max_tags=2), ["a", "b"])
 
 
 class PluginPackage(unittest.TestCase):
@@ -301,6 +490,31 @@ class PluginPackage(unittest.TestCase):
         ):
             with self.subTest(terms=terms):
                 self.assert_policy_paragraph(paragraphs, *terms)
+
+    def test_parent_and_implementer_can_select_only_the_relevant_task_methods(self):
+        instructions = read_package_text(ORCHESTRATE)
+        selection = next(line for line in instructions.splitlines() if "../swarm/methods.md" in line)
+        self.assertRegex(selection, r"必要な(?:もの|手法|手順)だけ")
+        self.assertRegex(selection, r"同じ導入版")
+        self.assertRegex(selection, r"委譲.*担当範囲.*必要な手法の本文.*渡")
+        self.assertRegex(selection, r"親と担当.*共通の手順")
+        self.assertRegex(selection, r"手法の適用.*権限の範囲内")
+        index = read_package_text(METHODS)
+        for name, method in TASK_METHODS.items():
+            with self.subTest(method=name):
+                self.assertIn(f"[{name}]({method.name})", index)
+
+    def test_task_method_documents_cover_the_required_workflows(self):
+        checks = {
+            "feature": (r"受け入れ条件", r"(?:小さな|小さい|独立した).{0,12}単位|検証可能な単位"),
+            "debug": (r"再現", r"仮説", r"切り分け|反証", r"回帰|再試験"),
+            "refactor": (r"既存|変更前", r"観測|挙動|動作", r"差分", r"変更後|前後"),
+        }
+        for name, terms in checks.items():
+            with self.subTest(method=name):
+                content = read_package_text(TASK_METHODS[name])
+                for term in terms:
+                    self.assertRegex(content, term)
 
     def test_model_and_review_tiers(self):
         models = tomllib.loads(read_package_text(MODELS))
