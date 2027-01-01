@@ -84,12 +84,20 @@ jobs:
           "$codex_bin/codex" --version
           export PATH="$codex_bin:$PATH"
           "$TEST_PYTHON" -I tests/test_plugin.py
-          permission_cli="$codex_bin/codex"
           if [[ "$RUNNER_OS" == Linux ]]; then
             permission_cli="$codex_dir/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+          else
+            case "$RUNNER_ARCH" in
+              ARM64) arch=arm64; target=aarch64-apple-darwin ;;
+              X64) arch=x64; target=x86_64-apple-darwin ;;
+              *) exit 1 ;;
+            esac
+            permission_cli="$codex_dir/node_modules/@openai/codex-darwin-$arch/vendor/$target/bin/codex"
           fi
-          "$TEST_PYTHON" -I tests/probe_permissions.py --codex "$permission_cli"
-          AGENTRC_CODEX="$permission_cli" "$TEST_PYTHON" -I tests/probe_delegation.py
+          permission_cli_dir="$(cd -P -- "$(dirname -- "$permission_cli")" && pwd -P)"
+          native_codex="$permission_cli_dir/${permission_cli##*/}"
+          "$TEST_PYTHON" -I tests/probe_permissions.py --codex "$native_codex"
+          AGENTRC_CODEX="$native_codex" "$TEST_PYTHON" -I tests/probe_delegation.py
 
       - name: Test release workflow offline
         if: runner.os == 'Linux'

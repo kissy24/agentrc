@@ -46,6 +46,7 @@ USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
 ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
 BUDGET_SCRIPT = Path("harness/budget.py")
+PERMISSIONS_SCRIPT = Path("harness/permissions.py")
 ORCHESTRATION_REQUIRED_STATE = {
     "active": True,
     "medium_or_larger": False,
@@ -57,7 +58,7 @@ ORCHESTRATION_REQUIRED_STATE = {
 }
 PACKAGE_FILES = {
     MANIFEST, *SKILL_POLICIES.values(), MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT,
-    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, *SKILL_DOCUMENTS,
+    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, PERMISSIONS_SCRIPT, *SKILL_DOCUMENTS,
 }
 TIERS = {
     "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
@@ -87,6 +88,15 @@ def orchestration_request(script, phase, payload, *, cwd, env):
     return subprocess.run(
         [sys.executable, "-I", str(script), phase], input=payload, cwd=cwd, env=env,
         capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+
+
+def permissions_request(script, payload, marker, *, cwd, env, codex=None):
+    codex = codex if codex is not None else Path(sys.executable).resolve()
+    return subprocess.run(
+        [sys.executable, "-I", str(script), "--codex", str(codex), "--", "/bin/sh", "-c",
+         'printf launched > "$1"', "fixture", str(marker)],
+        input=payload, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
 
 
@@ -1176,6 +1186,86 @@ class DelegationUsage(unittest.TestCase):
         self.assertIsNone(ambiguous["rows"][1]["total"])
 
 
+class PermissionLauncher(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="agentrc-permissions-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.work = self.root / "work"
+        self.home = self.root / "home"
+        self.test = self.work / "tests" / "assigned" / "test_example.py"
+        self.marker = self.test.parent / "launched"
+        self.test.parent.mkdir(parents=True)
+        self.test.write_text("initial\n", encoding="utf-8")
+        self.home.mkdir()
+        self.env = {
+            "PATH": os.defpath,
+            "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
+            "TMPDIR": str(self.root),
+        }
+        self.launcher = ROOT / PLUGIN / PERMISSIONS_SCRIPT
+        self.request = {"role": "reviewer", "target": str(self.work), "permissions": ["read"], "writes": []}
+
+    def grant_for_tester(self, file):
+        if sys.platform == "linux":
+            return {"kind": "test", "type": "directory", "path": str(file.parent)}
+        return {"kind": "test", "type": "file", "path": str(file)}
+
+    def assert_stopped(self, payload, reason, *, codex=None):
+        result = permissions_request(
+            self.launcher, payload, self.marker, cwd=self.work, env=self.env, codex=codex,
+        )
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertIn("agentrc permissions:", result.stderr)
+        self.assertRegex(result.stderr, reason)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.test.read_text(encoding="utf-8"), "initial\n")
+        self.assertFalse((self.home / ".codex").exists())
+
+    def test_malformed_request_stops_before_launch(self):
+        payload = "{"
+        with self.assertRaises(json.JSONDecodeError) as error:
+            json.loads(payload)
+        self.assert_stopped(payload, re.escape(str(error.exception)))
+
+    def test_unknown_roles_read_only_roles_and_role_inappropriate_grants_are_rejected(self):
+        grant = self.grant_for_tester(self.test)
+        for changes, reason in (
+            ({"role": "unknown"}, r"(?i)role"),
+            ({"permissions": ["read", "write"], "writes": [grant]}, r"(?i)read.only|role"),
+            ({"role": "tester", "writes": [grant]}, r"(?i)write|permission"),
+            ({"role": "implementer", "permissions": ["read", "write"], "writes": [grant]}, r"(?i)kind|role"),
+        ):
+            with self.subTest(changes=changes):
+                self.assert_stopped(json.dumps(self.request | changes), reason)
+
+    def test_rejects_an_assignment_outside_the_target_and_linked_assignment_paths(self):
+        outside = self.root / "outside" / "test_other.py"
+        outside.parent.mkdir()
+        outside.write_text("outside\n", encoding="utf-8")
+        alias = self.work / "alias"
+        alias.symlink_to(outside.parent, target_is_directory=True)
+        request = self.request | {"role": "tester", "permissions": ["read", "write"]}
+        for file, reason in ((outside, r"(?i)outside|target"), (alias / outside.name, r"(?i)symbolic link")):
+            with self.subTest(file=file):
+                self.assert_stopped(json.dumps(request | {"writes": [self.grant_for_tester(file)]}), reason)
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside\n")
+
+    def test_rejects_preexisting_hard_links_in_assigned_paths(self):
+        outside = self.root / "hardlink"
+        os.link(self.test, outside)
+        request = self.request | {
+            "role": "tester", "permissions": ["read", "write"], "writes": [self.grant_for_tester(self.test)],
+        }
+        self.assert_stopped(json.dumps(request), r"(?i)multiple hard links")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "initial\n")
+
+    def test_request_cannot_fall_back_when_codex_is_unavailable_or_wrong_version(self):
+        self.assert_stopped(json.dumps(self.request), r"(?i)Codex", codex=self.root / "unavailable-codex")
+        self.assert_stopped(json.dumps(self.request), r"(?i)Codex CLI version")
+
+
 @unittest.skipUnless(CODEX, "Codex CLIがPATHにありません")
 class PluginCLI(unittest.TestCase):
     def setUp(self):
@@ -1368,6 +1458,20 @@ class PluginCLI(unittest.TestCase):
         self.assertIs(report["allowed"], True)
         entry, = report["active"]
         self.assertEqual((entry["id"], entry["status"]), ("review", "reserved"))
+
+    def test_installed_permissions_uses_the_bundled_entrypoint(self):
+        installed = self.register_and_install()
+        instructions = (installed / OPERATIONS).read_text(encoding="utf-8")
+        self.assertIn(f'python3 -I "$plugin_dir/{PERMISSIONS_SCRIPT.as_posix()}"', instructions)
+        script = installed / PERMISSIONS_SCRIPT
+        shadow = self.work / PERMISSIONS_SCRIPT
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text("raise SystemExit('wrong permissions.py')\n", encoding="utf-8")
+        marker = self.work / "started"
+        stopped = permissions_request(script, "{", marker, cwd=self.work, env=self.env)
+        self.assertEqual(stopped.returncode, 2, (stopped.stdout, stopped.stderr))
+        self.assertIn("agentrc permissions:", stopped.stderr)
+        self.assertFalse(marker.exists())
 
     def write_legacy_package(self):
         # 同じプラグインIDと旧パスの検証に必要な最小限のローカル配布物を作る。
