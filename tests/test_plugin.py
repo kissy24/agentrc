@@ -19,9 +19,11 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKETPLACE = Path(".agents/plugins/marketplace.json")
 PLUGIN = Path("plugins/agentrc")
 MANIFEST = Path(".codex-plugin/plugin.json")
-SKILL = Path("skills/swarm/SKILL.md")
+ORCHESTRATE = Path("skills/orchestrate/SKILL.md")
+SWARM = Path("skills/swarm/SKILL.md")
 DOCSLIM = Path("skills/docslim/SKILL.md")
-SKILL_POLICY = SKILL.parent / "agents/openai.yaml"
+SKILL_ENTRYPOINTS = (ORCHESTRATE, SWARM, DOCSLIM)
+SKILL_POLICIES = {entry: entry.parent / "agents/openai.yaml" for entry in (ORCHESTRATE, SWARM)}
 ROLE_CHECKS = {
     "analyst": ("原因", "判断材料", "未確認"),
     "validator": ("原依頼", "受け入れ条件", "未確認"),
@@ -35,13 +37,26 @@ MODELS = Path("config/models.toml")
 POLICY = Path("config/policy.toml")
 OPERATIONS = Path("harness/operations.md")
 REVIEW_POLICY = Path("harness/review-policy.md")
-METHODS = SKILL.parent / "methods.md"
+METHODS = SWARM.parent / "methods.md"
 ROLE_FILES = {name: Path("roles") / f"{name}.md" for name in ROLE_CHECKS}
 REFERENCE_FILES = (MODEL_SELECTION, OPERATIONS, REVIEW_POLICY, METHODS)
-SKILL_DOCUMENTS = {SKILL, DOCSLIM, *REFERENCE_FILES, *ROLE_FILES.values()}
+SKILL_DOCUMENTS = {*SKILL_ENTRYPOINTS, *REFERENCE_FILES, *ROLE_FILES.values()}
 USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
-PACKAGE_FILES = {MANIFEST, SKILL_POLICY, MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT, *SKILL_DOCUMENTS}
+ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
+ORCHESTRATION_REQUIRED_STATE = {
+    "active": True,
+    "medium_or_larger": False,
+    "high_risk": False,
+    "pending_decision": False,
+    "requirements_changed": False,
+    "resume_pending": False,
+    "blocking_findings": False,
+}
+PACKAGE_FILES = {
+    MANIFEST, *SKILL_POLICIES.values(), MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT,
+    ORCHESTRATION_SCRIPT, *SKILL_DOCUMENTS,
+}
 TIERS = {
     "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
     "R1": "medium", "R2": "high", "R3": "medium", "R4": "high",
@@ -50,7 +65,7 @@ TIERS = {
 PLUGIN_ID = "agentrc@agentrc"
 CODEX = shutil.which("codex")
 LEGACY_VERSION = "0.7.0"
-LEGACY_USAGE_SCRIPT = SKILL.parent / "scripts/usage.py"
+LEGACY_USAGE_SCRIPT = SWARM.parent / "scripts/usage.py"
 
 
 def read_json(path):
@@ -64,6 +79,13 @@ def read_package_text(path):
 def policy_paragraphs(instructions):
     paragraphs = re.split(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])", instructions)
     return [re.sub(r"\s+", "", paragraph) for paragraph in paragraphs]
+
+
+def orchestration_request(script, phase, payload, *, cwd, env):
+    return subprocess.run(
+        [sys.executable, "-I", str(script), phase], input=payload, cwd=cwd, env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
 
 
 class PluginPackage(unittest.TestCase):
@@ -105,14 +127,14 @@ class PluginPackage(unittest.TestCase):
 
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
-        skill = read_package_text(SKILL)
-        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT):
+        skill = read_package_text(ORCHESTRATE)
+        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT, ORCHESTRATION_SCRIPT):
             with self.subTest(document=document):
-                self.assertIn(f"]({os.path.relpath(document, SKILL.parent)})", skill)
+                self.assertIn(f"]({os.path.relpath(document, ORCHESTRATE.parent)})", skill)
         for relative in sorted(SKILL_DOCUMENTS):
             path = package / relative
             content = read_package_text(relative)
-            if relative in (SKILL, DOCSLIM):
+            if relative in SKILL_ENTRYPOINTS:
                 header = re.match(r"\A---\n(.+?)\n---\n(.+)", content, re.DOTALL)
                 self.assertIsNotNone(header, path)
                 self.assertRegex(header[1], rf"(?m)^name: {relative.parent.name}\s*$")
@@ -125,11 +147,17 @@ class PluginPackage(unittest.TestCase):
                 self.assertTrue(destination.is_relative_to(package), (path, link))
                 self.assertTrue(destination.is_file(), (path, link))
 
-    def test_swarm_disables_implicit_invocation(self):
-        self.assertRegex(read_package_text(SKILL_POLICY), r"(?m)^policy:\n  allow_implicit_invocation: false$")
+    def test_orchestration_entrypoints_disable_implicit_invocation(self):
+        for entry, policy in SKILL_POLICIES.items():
+            with self.subTest(entry=entry):
+                self.assertRegex(read_package_text(policy), r"(?m)^policy:\n  allow_implicit_invocation: false$")
 
-    def test_swarm_uses_docslim_for_document_work_without_explicit_invocation(self):
-        instructions = read_package_text(SKILL)
+    def test_readme_limits_orchestrate_to_trial_use(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertRegex(readme, r"\$agentrc:orchestrate[^。\n]*試験利用[^。\n]*(?:限定|限る|限り|限り?ます)")
+
+    def test_orchestrate_uses_docslim_for_document_work_without_explicit_invocation(self):
+        instructions = read_package_text(ORCHESTRATE)
         policy, = (line for line in instructions.splitlines() if "../docslim/SKILL.md" in line)
         for required in (
             "文書の作成・更新・整理・レビュー",
@@ -148,20 +176,44 @@ class PluginPackage(unittest.TestCase):
         self.assertIn("優先して使う", header[1])
         self.assertIn("文書更新の要否", header[1])
 
-    def test_swarm_session_policy(self):
-        instructions = read_package_text(SKILL)
-        self.assertIn("各セッションの開始時は無効", instructions)
-        self.assertIn("`$agentrc:swarm` を明示的に呼び出した依頼から有効", instructions)
-        self.assertIn("明示的に無効化を指示するまで、新しい依頼にも適用", instructions)
-        self.assertIn("無効化後は再び明示的に呼び出されるまで適用しない", instructions)
+    def test_orchestrate_session_policy(self):
+        instructions = read_package_text(ORCHESTRATE)
+        paragraphs = policy_paragraphs(instructions)
+        self.assertRegex(instructions, r"セッション[^。\n]*開始[^。\n]*無効")
+        self.assertRegex(instructions, r"\$agentrc:orchestrate[^。\n]*明示[^。\n]*有効")
+        self.assertRegex(instructions, r"(?:解除|無効化)[^。\n]*まで[^。\n]*(?:引き継|新しい依頼|有効)")
+        self.assert_policy_paragraph(paragraphs, "解除", "停止", "再び明示", "適用しない")
+        self.assert_policy_paragraph(paragraphs, "新しい依頼", "担当", "許可範囲", "選び直す")
+
+    def test_swarm_routes_through_orchestration_with_a_parallel_preference(self):
+        instructions = read_package_text(SWARM)
+        common_entry = os.path.relpath(ORCHESTRATE, SWARM.parent)
+        self.assertIn(f"]({common_entry})", instructions)
+        self.assertIn("$agentrc:swarm", instructions)
+        self.assertRegex(instructions, r"並列[^。\n]*(?:希望|優先)")
+        self.assert_policy_paragraph(policy_paragraphs(instructions), "承認", "検証")
+
+    def test_every_strategy_requires_an_independent_review(self):
+        instructions = read_package_text(ORCHESTRATE)
+        for strategy in ("Direct", "Delegate", "Swarm", "Race", "Adversarial"):
+            with self.subTest(strategy=strategy):
+                self.assertRegex(instructions, rf"\b{strategy}\b")
+        self.assertRegex(
+            instructions, r"(?:全(?:ての)?戦略|すべての戦略|戦略[^。\n]*(?:かかわらず|問わず))[^。\n]*独立レビュー",
+        )
+        self.assertRegex(
+            instructions,
+            r"Race[^。\n]*選[^。\n]*候補[^。\n]*最終レビュー[^。\n]*(?:行う|必須)"
+            r"|候補[^。\n]*選[^。\n]*だけでは[^。\n]*(?:完了しない|満たさない)",
+        )
 
     def test_pending_user_decision_stops_dependent_changes(self):
-        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        paragraphs = policy_paragraphs(read_package_text(ORCHESTRATE))
         self.assert_policy_paragraph(paragraphs, "停止", "回答を受けるまで", "依存")
         self.assert_policy_paragraph(paragraphs, "承認", "回答", "技術条件", "代用しない")
 
     def test_medium_and_larger_changes_require_plan_approval_before_editing(self):
-        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        paragraphs = policy_paragraphs(read_package_text(ORCHESTRATE))
         self.assert_policy_paragraph(paragraphs, "中規模以上", "編集", "前", "計画", "承認", "必須")
         self.assert_policy_paragraph(paragraphs, "小規模", "原則", "不要")
         self.assert_policy_paragraph(
@@ -171,19 +223,20 @@ class PluginPackage(unittest.TestCase):
         )
 
     def test_completion_requires_agreed_conditions_and_current_verification(self):
-        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        paragraphs = policy_paragraphs(read_package_text(ORCHESTRATE))
         self.assert_policy_paragraph(paragraphs, "個別", "共通", "完了")
-        self.assert_policy_paragraph(paragraphs, "変更", "再合意")
+        self.assert_policy_paragraph(paragraphs, "要件変更", "止め", "再合意", "再開")
         self.assert_policy_paragraph(paragraphs, "変更", "検証", "失効")
         self.assert_policy_paragraph(paragraphs, "同じ", "検証", "再利用")
 
     def test_handoff_preserves_unrun_checks_and_changed_requirements(self):
-        paragraphs = policy_paragraphs(read_package_text(SKILL))
+        paragraphs = policy_paragraphs(read_package_text(ORCHESTRATE))
         self.assert_policy_paragraph(paragraphs, "失敗", "未実行", "引き継", "必須", "次工程")
         self.assert_policy_paragraph(paragraphs, "要件変更", "失効", "validator", "再照合")
+        self.assert_policy_paragraph(paragraphs, "中断", "復帰", "差分", "未確認")
 
     def test_delegation_report_defines_which_agents_to_count(self):
-        skill = read_package_text(SKILL)
+        skill = read_package_text(ORCHESTRATE)
         self.assertIn("## 委譲実績", skill)
         report = skill.split("## 委譲実績", 1)[1].split("\n## ", 1)[0]
         paragraphs = policy_paragraphs(report)
@@ -194,7 +247,7 @@ class PluginPackage(unittest.TestCase):
         self.assert_policy_paragraph(paragraphs, "拒否", "成功", "分け")
 
     def test_every_report_discloses_token_usage_by_agent(self):
-        instructions = read_package_text(SKILL)
+        instructions = read_package_text(ORCHESTRATE)
         paragraphs = policy_paragraphs(instructions)
         self.assert_policy_paragraph(paragraphs, "毎回", "親", "担当", "トークン", "内訳")
         self.assert_policy_paragraph(paragraphs, "入力", "キャッシュ", "出力", "推論")
@@ -287,12 +340,12 @@ class PluginPackage(unittest.TestCase):
                 self.assert_policy_paragraph(steps, *terms)
 
     def test_delegation_and_independent_review_rules(self):
-        skill = read_package_text(SKILL)
+        skill = read_package_text(ORCHESTRATE)
         for required in ("汎用", "受け入れ条件", "再委譲"):
             self.assertIn(required, skill)
         limits = tomllib.loads(read_package_text(POLICY))["limits"]
         self.assertEqual(limits["max_active"], 3)
-        selection = os.path.relpath(MODEL_SELECTION, SKILL.parent)
+        selection = os.path.relpath(MODEL_SELECTION, ORCHESTRATE.parent)
         self.assert_policy_paragraph(
             policy_paragraphs(skill), "起動", f"]({selection}#設定の解決)", "実効上限を守り",
         )
@@ -316,10 +369,175 @@ class PluginPackage(unittest.TestCase):
         self.assert_policy_paragraph(paragraphs, "失効", "最終版", "S2", "再実施")
         self.assert_policy_paragraph(paragraphs, "ID", "修正済み", "再確認済み", "判定根拠")
 
+    def test_s2_reviewer_can_return_after_implementation_and_stays_independent(self):
+        instructions = read_package_text(ORCHESTRATE)
+        policy = read_package_text(REVIEW_POLICY)
+        review_policy = os.path.relpath(REVIEW_POLICY, ORCHESTRATE.parent)
+        paragraphs = policy_paragraphs(instructions)
+        self.assert_policy_paragraph(paragraphs, "同じS2担当", "再依頼", f"]({review_policy})", "従う")
+        self.assertRegex(
+            policy, r"設計時のS2担当[^。\n]*実装後[^。\n]*独立性と必要な水準[^。\n]*満たす場合に再利用できる",
+        )
+        self.assert_policy_paragraph(
+            paragraphs, "通常レビュー", "S2", "作成者", "テスト担当", "互いに独立",
+        )
+        self.assert_policy_paragraph(
+            policy_paragraphs(policy), "通常レビュー担当", "セキュリティレビュー担当",
+            "成果物の作成者", "テスト担当", "互い", "別スレッド",
+        )
+
     def test_delegation_reporting_counts_initial_and_follow_up_work(self):
-        skill = read_package_text(SKILL)
+        skill = read_package_text(ORCHESTRATE)
         for term in ("委譲実績", "起動数（親を除く）", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
             self.assertIn(term, skill)
+
+
+class OrchestrationGate(unittest.TestCase):
+    review_state = {
+        "reviewer_available": True,
+        "final_review_passed": True,
+        "final_reviewer_independent": True,
+    }
+    security_state = {
+        "design_s2_passed": True,
+        "design_s2_independent": True,
+        "final_s2_passed": True,
+        "final_s2_independent": True,
+    }
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="agentrc-orchestration-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.script = self.root / ORCHESTRATION_SCRIPT.name
+        shutil.copyfile(ROOT / PLUGIN / ORCHESTRATION_SCRIPT, self.script)
+        self.env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.root),
+            "CODEX_HOME": str(self.root / ".codex"),
+            "TMPDIR": str(self.root),
+            "XDG_CACHE_HOME": str(self.root / ".cache"),
+            "XDG_CONFIG_HOME": str(self.root / ".config"),
+            "XDG_DATA_HOME": str(self.root / ".local/share"),
+            "XDG_STATE_HOME": str(self.root / ".local/state"),
+        }
+
+    def run_gate(self, phase, payload):
+        return orchestration_request(self.script, phase, payload, cwd=self.root, env=self.env)
+
+    def assert_gate(self, phase, evidence, *reasons):
+        result = self.run_gate(phase, json.dumps(ORCHESTRATION_REQUIRED_STATE | evidence))
+        self.assertEqual(result.returncode, 1 if reasons else 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        self.assertIs(report["allowed"], not reasons)
+        self.assertCountEqual(report["reasons"], reasons)
+
+    def test_pending_and_stale_work_blocks_every_phase_even_with_prior_evidence(self):
+        ready = self.review_state | {
+            "plan_approved": True, "operation_authorized": True, "required_checks_passed": True,
+        }
+        for phase in ("edit", "operate", "complete"):
+            with self.subTest(phase=phase):
+                self.assert_gate(phase, ready)
+            for key, value in (
+                ("active", False), ("pending_decision", True), ("requirements_changed", True),
+                ("resume_pending", True), ("blocking_findings", True),
+            ):
+                with self.subTest(phase=phase, key=key):
+                    self.assert_gate(phase, ready | {key: value}, key)
+
+    def test_authorized_remediation_can_edit_but_cannot_operate_or_complete(self):
+        ready = self.review_state | self.security_state | {
+            "medium_or_larger": True,
+            "high_risk": True,
+            "plan_approved": True,
+            "operation_authorized": True,
+            "required_checks_passed": True,
+            "blocking_findings": True,
+        }
+        self.assert_gate("edit", ready, "blocking_findings")
+        self.assert_gate("edit", ready | {"remediation_authorized": False}, "blocking_findings")
+        remediation = ready | {"remediation_authorized": True}
+        self.assert_gate("edit", remediation)
+        for phase in ("operate", "complete"):
+            with self.subTest(phase=phase):
+                self.assert_gate(phase, remediation, "blocking_findings")
+
+        for key, value in (
+            ("active", False), ("pending_decision", True), ("requirements_changed", True), ("resume_pending", True),
+            ("plan_approved", False), ("reviewer_available", False),
+            ("design_s2_passed", False), ("design_s2_independent", False),
+        ):
+            with self.subTest(key=key):
+                self.assert_gate("edit", remediation | {key: value}, key)
+
+    def test_medium_changes_require_approval_before_editing_and_in_later_phases(self):
+        ready = self.review_state | {
+            "medium_or_larger": True, "operation_authorized": True, "required_checks_passed": True,
+        }
+        for phase in ("edit", "operate", "complete"):
+            with self.subTest(phase=phase):
+                self.assert_gate(phase, ready, "plan_approved")
+                self.assert_gate(phase, ready | {"plan_approved": False}, "plan_approved")
+                self.assert_gate(phase, ready | {"plan_approved": True})
+
+    def test_review_unavailability_blocks_editing_and_completion(self):
+        self.assert_gate("edit", {}, "reviewer_available")
+        ready = self.review_state | {"required_checks_passed": True}
+        self.assert_gate("complete", ready)
+        for key in (*self.review_state, "required_checks_passed"):
+            with self.subTest(key=key):
+                self.assert_gate("complete", ready | {key: False}, key)
+
+    def test_high_risk_requires_independent_s2_at_design_and_after_implementation(self):
+        design_ready = {
+            "high_risk": True, "reviewer_available": True, "design_s2_passed": True, "design_s2_independent": True,
+        }
+        self.assert_gate("edit", design_ready)
+        for key in ("design_s2_passed", "design_s2_independent"):
+            with self.subTest(phase="edit", key=key):
+                self.assert_gate("edit", design_ready | {key: False}, key)
+
+        final_ready = self.security_state | self.review_state | {"high_risk": True}
+        phase_requirements = {"complete": "required_checks_passed", "operate": "operation_authorized"}
+        for phase, required in phase_requirements.items():
+            ready = final_ready | {required: True}
+            with self.subTest(phase=phase):
+                self.assert_gate(phase, ready)
+            for key in (*self.security_state, *self.review_state, required):
+                with self.subTest(phase=phase, key=key):
+                    self.assert_gate(phase, ready | {key: False}, key)
+
+    def test_reports_all_reasons_when_more_than_one_requirement_is_missing(self):
+        self.assert_gate(
+            "edit", {"pending_decision": True, "medium_or_larger": True},
+            "pending_decision", "plan_approved", "reviewer_available",
+        )
+
+    def test_invalid_input_fails_closed(self):
+        valid = ORCHESTRATION_REQUIRED_STATE | {"reviewer_available": True}
+        malformed = {
+            "EOF": "",
+            "whitespace": " \n",
+            "truncated": '{"active":',
+            "wrong root": "[]",
+            "unknown key": json.dumps(valid | {"strategy": "Direct"}),
+            "conflicting duplicate key": json.dumps(valid)[:-1] + ', "active": false}',
+            "matching duplicate key": json.dumps(valid)[:-1] + ', "active": true}',
+            "integer": json.dumps(valid | {"reviewer_available": 1}),
+            "string": json.dumps(valid | {"active": "true"}),
+            "null": json.dumps(valid | {"plan_approved": None}),
+            "invalid remediation authorization": json.dumps(valid | {"remediation_authorized": "true"}),
+        }
+        for key in ORCHESTRATION_REQUIRED_STATE:
+            malformed[f"missing {key}"] = json.dumps({name: value for name, value in valid.items() if name != key})
+        for case, payload in malformed.items():
+            with self.subTest(case=case):
+                result = self.run_gate("edit", payload)
+                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, "")
+                self.assertTrue(result.stderr.strip())
 
 
 class DelegationPolicy(unittest.TestCase):
@@ -808,6 +1026,21 @@ class PluginCLI(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual((report["tier"], report["source"]), ("T2", "bundled"))
 
+        instructions = (installed / ORCHESTRATE).read_text(encoding="utf-8")
+        command, = re.findall(r'`python3 -I "(\$plugin_dir/[^"\n]*orchestration\.py)"', instructions)
+        script = Path(command.replace("$plugin_dir", str(installed), 1))
+        self.assertEqual(script.resolve(), installed / ORCHESTRATION_SCRIPT)
+        shadow = self.work / ORCHESTRATION_SCRIPT
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text("raise SystemExit('wrong orchestration.py')\n", encoding="utf-8")
+        gate = orchestration_request(
+            script, "complete", json.dumps(ORCHESTRATION_REQUIRED_STATE), cwd=self.work, env=self.env,
+        )
+        self.assertEqual(gate.returncode, 1, (gate.stdout, gate.stderr))
+        decision = json.loads(gate.stdout)
+        self.assertIs(decision["allowed"], False)
+        self.assertIn("final_review_passed", decision["reasons"])
+
         self.remove_plugin_and_marketplace()
         self.assertFalse(installed.exists())
         self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), set())
@@ -867,9 +1100,9 @@ class PluginCLI(unittest.TestCase):
         # 同じプラグインIDと旧パスの検証に必要な最小限のローカル配布物を作る。
         files = {
             MANIFEST: json.dumps({"name": "agentrc", "version": LEGACY_VERSION, "description": "Legacy layout"}),
-            SKILL: "---\nname: swarm\ndescription: Legacy swarm\n---\n\nLegacy swarm\n",
+            SWARM: "---\nname: swarm\ndescription: Legacy swarm\n---\n\nLegacy swarm\n",
             DOCSLIM: "---\nname: docslim\ndescription: Legacy docslim\n---\n\nLegacy docslim\n",
-            SKILL_POLICY: "policy:\n  allow_implicit_invocation: false\n",
+            SKILL_POLICIES[SWARM]: "policy:\n  allow_implicit_invocation: false\n",
             LEGACY_USAGE_SCRIPT: "# Legacy usage path\n",
         }
         for relative, content in files.items():
@@ -916,6 +1149,8 @@ class PluginCLI(unittest.TestCase):
         previous = self.register_and_install()
         self.assertEqual(read_json(previous / MANIFEST)["version"], LEGACY_VERSION)
         self.assertTrue((previous / LEGACY_USAGE_SCRIPT).is_file())
+        self.assertTrue((previous / SWARM).is_file())
+        self.assertFalse((previous / ORCHESTRATE).exists())
         self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), {"agentrc:docslim"})
         assert_assets_preserved("install legacy layout")
 
@@ -929,6 +1164,7 @@ class PluginCLI(unittest.TestCase):
 
         self.assertEqual(self.install_plugin(), installed)
         self.assert_current_package_installed(installed)
+        self.assertEqual(self.visible_plugin_skills(self.invoke("debug", "prompt-input")), {"agentrc:docslim"})
         assert_assets_preserved("repeat update")
 
         self.remove_plugin_and_marketplace()
