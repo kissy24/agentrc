@@ -24,8 +24,11 @@ ORCHESTRATE = Path("skills/orchestrate/SKILL.md")
 SWARM = Path("skills/swarm/SKILL.md")
 DOCSLIM = Path("skills/docslim/SKILL.md")
 ESTIMATE = Path("skills/estimate/SKILL.md")
-SKILL_ENTRYPOINTS = (ORCHESTRATE, SWARM, DOCSLIM, ESTIMATE)
-SKILL_POLICIES = {entry: entry.parent / "agents/openai.yaml" for entry in (ORCHESTRATE, SWARM, ESTIMATE)}
+RETROSPECTIVE = Path("skills/retrospective/SKILL.md")
+SKILL_ENTRYPOINTS = (ORCHESTRATE, SWARM, DOCSLIM, ESTIMATE, RETROSPECTIVE)
+SKILL_POLICIES = {
+    entry: entry.parent / "agents/openai.yaml" for entry in (ORCHESTRATE, SWARM, ESTIMATE, RETROSPECTIVE)
+}
 ROLE_CHECKS = {
     "analyst": ("原因", "判断材料", "未確認"),
     "validator": ("原依頼", "受け入れ条件", "未確認"),
@@ -54,6 +57,7 @@ POLICY_SCRIPT = Path("harness/policy.py")
 ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
 BUDGET_SCRIPT = Path("harness/budget.py")
 ESTIMATE_SCRIPT = Path("harness/estimate.py")
+RETROSPECTIVE_SCRIPT = Path("harness/retrospective.py")
 PERMISSIONS_SCRIPT = Path("harness/permissions.py")
 ORCHESTRATION_REQUIRED_STATE = {
     "active": True,
@@ -66,7 +70,8 @@ ORCHESTRATION_REQUIRED_STATE = {
 }
 PACKAGE_FILES = {
     MANIFEST, *SKILL_POLICIES.values(), MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT,
-    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, ESTIMATE_SCRIPT, PERMISSIONS_SCRIPT, *SKILL_DOCUMENTS,
+    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, ESTIMATE_SCRIPT, RETROSPECTIVE_SCRIPT,
+    PERMISSIONS_SCRIPT, *SKILL_DOCUMENTS,
 }
 TIERS = {
     "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
@@ -479,7 +484,9 @@ class PluginPackage(unittest.TestCase):
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
         skill = read_package_text(ORCHESTRATE)
-        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT, ORCHESTRATION_SCRIPT, ESTIMATE):
+        for document in (
+            *REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT, ORCHESTRATION_SCRIPT, ESTIMATE, RETROSPECTIVE,
+        ):
             with self.subTest(document=document):
                 self.assertIn(f"]({os.path.relpath(document, ORCHESTRATE.parent)})", skill)
         for relative in sorted(SKILL_DOCUMENTS):
@@ -603,8 +610,8 @@ class PluginPackage(unittest.TestCase):
 
     def test_delegation_report_defines_which_agents_to_count(self):
         skill = read_package_text(ORCHESTRATE)
-        self.assertIn("## 委譲実績", skill)
-        report = skill.split("## 委譲実績", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("## 明示要求時の計測詳細", skill)
+        report = skill.split("## 明示要求時の計測詳細", 1)[1].split("\n## ", 1)[0]
         paragraphs = policy_paragraphs(report)
         self.assertIn("親を除く", report)
         self.assert_policy_paragraph(paragraphs, "今回", "累計", "範囲")
@@ -612,12 +619,24 @@ class PluginPackage(unittest.TestCase):
         self.assert_policy_paragraph(paragraphs, "再開", "新規起動", "数えない")
         self.assert_policy_paragraph(paragraphs, "拒否", "成功", "分け")
 
-    def test_every_report_discloses_token_usage_by_agent(self):
+    def test_report_details_require_an_explicit_request(self):
         instructions = read_package_text(ORCHESTRATE)
-        paragraphs = policy_paragraphs(instructions)
-        self.assert_policy_paragraph(paragraphs, "毎回", "親", "担当", "トークン", "内訳")
-        self.assert_policy_paragraph(paragraphs, "入力", "キャッシュ", "出力", "推論")
-        self.assert_policy_paragraph(paragraphs, "委譲", "効率")
+        ordinary, details = instructions.split("## 明示要求時の計測詳細", 1)
+        self.assert_policy_paragraph(policy_paragraphs(ordinary), "最終回答", "検証", "例外", "未実施")
+        self.assertNotRegex(ordinary, r"(?m)^#{2,3} (?:委譲実績|トークン消費)\s*$")
+        self.assertNotIn("トークン消費の報告は省略しない", ordinary)
+        self.assertNotIn("毎回の最終回答で委譲実績", ordinary)
+        self.assertRegex(details, r"明示[^。\n]*(?:だけ|限り)")
+        self.assert_policy_paragraph(policy_paragraphs(details), "入力", "キャッシュ", "出力", "推論")
+        self.assertIn(f"]({os.path.relpath(USAGE_SCRIPT, ORCHESTRATE.parent)})", instructions)
+
+    def test_orchestrate_connects_retrospective_to_completion_and_major_problems(self):
+        instructions = read_package_text(ORCHESTRATE)
+        self.assertIn("## 改善候補の確認", instructions)
+        retrospective = instructions.split("## 改善候補の確認", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("重大な問題", retrospective)
+        self.assertRegex(retrospective, r"終了|完了")
+        self.assertIn(f"]({os.path.relpath(RETROSPECTIVE, ORCHESTRATE.parent)})", retrospective)
 
     def test_role_documents_define_distinct_scopes(self):
         for role, checks in ROLE_CHECKS.items():
@@ -787,8 +806,9 @@ class PluginPackage(unittest.TestCase):
 
     def test_delegation_reporting_counts_initial_and_follow_up_work(self):
         skill = read_package_text(ORCHESTRATE)
-        for term in ("委譲実績", "起動数（親を除く）", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
-            self.assertIn(term, skill)
+        report = skill.split("## 明示要求時の計測詳細", 1)[1].split("\n## ", 1)[0]
+        for term in ("委譲実績", "親を除く", "新規起動", "再利用", "追加依頼", "最大同時稼働", "未確認"):
+            self.assertIn(term, report)
 
 
 class OrchestrationGate(unittest.TestCase):
@@ -1924,6 +1944,114 @@ class StrategyEstimate(unittest.TestCase):
                 self.assertIn("invalid_estimate_input", result.stderr)
 
 
+class Retrospective(unittest.TestCase):
+    request = {
+        "trigger": "completion",
+        "category": "missing_procedure",
+        "duplicate_check": "not_started",
+        "submission": "not_attempted",
+        "generalizable": True,
+        "improvement_possible": True,
+        "secret_suspected": False,
+        "s2_required": False,
+        "s2_passed": False,
+        "destination_authorized": True,
+        "search_authorized": True,
+        "create_authorized": True,
+        "duplicate_scope_confirmed": True,
+        "draft_destination_confirmed": True,
+    }
+
+    def run_request(self, payload):
+        with tempfile.TemporaryDirectory(prefix="agentrc-retrospective-") as directory:
+            result = subprocess.run(
+                [sys.executable, "-I", str(ROOT / PLUGIN / RETROSPECTIVE_SCRIPT)],
+                input=payload, cwd=directory, env={}, capture_output=True, text=True,
+                encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            return result
+
+    def assert_action(self, expected, **changes):
+        result = self.run_request(json.dumps(self.request | changes))
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["action"], expected)
+        self.assertTrue(decision["reason"])
+        if expected in {"skip", "stop", "registered"}:
+            self.assertIsNone(decision["candidate"])
+        return decision["candidate"]
+
+    def test_only_generalizable_improvements_proceed_to_search(self):
+        for changes in (
+            {"category": "none"}, {"generalizable": False}, {"improvement_possible": False},
+        ):
+            with self.subTest(changes=changes):
+                self.assert_action("skip", **changes)
+        for trigger in ("completion", "major_problem"):
+            with self.subTest(trigger=trigger):
+                self.assert_action("search", trigger=trigger)
+        self.assert_action("stop", secret_suspected=True)
+        self.assert_action("stop", duplicate_check="clear", secret_suspected=True)
+
+    def test_issue_candidate_uses_the_same_anonymous_template_after_search(self):
+        observations = {
+            "repeated_failure": "実測では、同じ原因または同一条件で失敗を繰り返した。",
+            "excessive_delegation": "実測では、既存の担当や有効な証拠で足りる範囲を重複して委譲した。",
+            "missing_procedure": "実測では、必要な確認や判断の手順が欠け、作業の停止または手戻りが起きた。",
+        }
+        for category, observation in observations.items():
+            with self.subTest(category=category):
+                before = self.assert_action("search", category=category)
+                after = self.assert_action("create", category=category, duplicate_check="clear")
+                self.assertEqual(after, before)
+                self.assertEqual(after["id"], category)
+                self.assertEqual(after["search_query"], "is:issue")
+                self.assertTrue(after["title"].strip())
+                for field in ("分類", "再現条件", "期待と実測", "原因仮説", "改善案", "回帰条件"):
+                    self.assertIn(field, after["body"])
+                measurement = after["body"].split("## 期待と実測\n\n", 1)[1].split("\n\n", 1)[0]
+                self.assertIn(observation, measurement)
+
+    def test_permissions_and_duplicate_search_gate_creation(self):
+        draft = self.assert_action("draft", duplicate_check="clear", create_authorized=False)
+        self.assertEqual(draft, self.assert_action("search"))
+        self.assert_action("stop", s2_required=True)
+        self.assert_action("stop", duplicate_check="clear", s2_required=True)
+        self.assert_action("create", duplicate_check="clear", s2_required=True, s2_passed=True)
+        for outcome in ("duplicate", "incomplete", "failed"):
+            with self.subTest(outcome=outcome):
+                self.assert_action("stop", duplicate_check=outcome)
+        for permission in ("destination_authorized", "search_authorized"):
+            with self.subTest(permission=permission):
+                self.assert_action("draft", **{permission: False})
+        self.assert_action("stop", duplicate_check="clear", duplicate_scope_confirmed=False)
+        self.assert_action("draft", duplicate_check="clear", draft_destination_confirmed=False)
+
+    def test_send_result_prevents_duplicate_creation_when_resuming(self):
+        self.assert_action("create", duplicate_check="clear")
+        for submission, expected in (("failed", "stop"), ("unknown", "stop"), ("registered", "registered")):
+            with self.subTest(submission=submission):
+                self.assert_action(expected, duplicate_check="clear", submission=submission)
+                self.assert_action(expected, duplicate_check="not_started", submission=submission)
+
+    def test_invalid_input_does_not_echo_raw_data(self):
+        marker = "fixture-private-workspace-marker"
+        for payload in (
+            "{", json.dumps(self.request | {"generalizable": "yes"}),
+            json.dumps({key: value for key, value in self.request.items() if key != "secret_suspected"}),
+            json.dumps(self.request)[:-1] + ', "secret_suspected": true}',
+            json.dumps(self.request | {"duplicate_check": marker}),
+            json.dumps(self.request | {"workspace_context": marker}),
+        ):
+            with self.subTest(payload=payload):
+                result = self.run_request(payload)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("invalid_retrospective_input", result.stderr)
+                self.assertNotIn(marker, result.stderr)
+
+
 class DelegationUsage(unittest.TestCase):
     earlier = "2026-12-30T12:00:00Z"
     latest = "2026-12-30T12:02:00Z"
@@ -2411,6 +2539,23 @@ class PluginCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(json.loads(result.stdout)["selected"], "direct")
 
+    def test_installed_retrospective_uses_the_bundled_entrypoint(self):
+        installed = self.register_and_install()
+        instructions = (installed / RETROSPECTIVE).read_text(encoding="utf-8")
+        command = re.search(r'python3 -I "(\$plugin_dir/[^"\n]*retrospective\.py)"', instructions)
+        self.assertIsNotNone(command)
+        script = Path(command[1].replace("$plugin_dir", str(installed), 1))
+        self.assertEqual(script.resolve(), installed / RETROSPECTIVE_SCRIPT)
+        shadow = self.work / RETROSPECTIVE_SCRIPT
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text("raise SystemExit('wrong retrospective.py')\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-I", str(script)], input=json.dumps(Retrospective.request), cwd=self.work,
+            env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout)["action"], "search")
+
     def test_installed_permissions_uses_the_bundled_entrypoint(self):
         installed = self.register_and_install()
         instructions = (installed / OPERATIONS).read_text(encoding="utf-8")
@@ -2450,7 +2595,9 @@ class PluginCLI(unittest.TestCase):
             self.target / "agents/reviewer.toml": b'name = "reviewer"\n',
             self.target / "AGENTS.md": b"Personal project rules\n",
             self.target / "hooks.json": b'{"hooks":{}}\n',
-            self.target / "skills/retrospective/SKILL.md": b"Old personal skill\n",
+            self.target / RETROSPECTIVE: (
+                b"---\nname: retrospective\ndescription: Personal retrospective\n---\n\nOld personal skill\n"
+            ),
             store / ("a" * 32 + ".json"): b'{"kind":"implementation"}\n',
             store / "stop.enabled": b"",
         }
