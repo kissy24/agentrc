@@ -39,7 +39,9 @@ $agentrc:swarm このリポジトリの導入手順と解除手順を読み取�
 
 親は必須検査と独立レビューの結果を対象版に結び付けます。再開時は記録を照合し、残った条件だけを確認します。証拠の判定器には Python 3.11以上が必要です。リンクされたGitワークツリーでは、管理用と共有用のディレクトリを親が照合して指定します。[検証の記録と再開](plugins/agentrc/harness/evidence.md)
 
-終了時に委譲実績と親・各担当のトークン内訳を報告します。作業の停止・再開や報告の詳しい条件は[orchestrate の手順](plugins/agentrc/skills/orchestrate/SKILL.md)を参照してください。
+通常の最終回答は成果、検証結果、例外、未確認事項を伝えます。委譲実績やトークン消費の詳細は、必要なときに明示的に依頼してください。[明示要求時の計測詳細](plugins/agentrc/skills/orchestrate/SKILL.md#明示要求時の計測詳細)
+
+重大な問題の発生時と作業終了時に、親は再発防止の候補を分類します。Issueの検索と登録には宛先と操作ごとの許可が必要です。単独で確認するときは `$agentrc:retrospective` を明示的に呼び出します。[改善候補の確認手順](plugins/agentrc/skills/retrospective/SKILL.md)
 
 文書の作成・更新・整理・レビューや、実装に合わせた文書更新の判断には docslim を使います。`orchestrate` が有効な間は自動で適用します。文書だけを扱う場合は単独でも呼び出せます。
 
