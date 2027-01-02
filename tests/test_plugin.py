@@ -23,8 +23,9 @@ MANIFEST = Path(".codex-plugin/plugin.json")
 ORCHESTRATE = Path("skills/orchestrate/SKILL.md")
 SWARM = Path("skills/swarm/SKILL.md")
 DOCSLIM = Path("skills/docslim/SKILL.md")
-SKILL_ENTRYPOINTS = (ORCHESTRATE, SWARM, DOCSLIM)
-SKILL_POLICIES = {entry: entry.parent / "agents/openai.yaml" for entry in (ORCHESTRATE, SWARM)}
+ESTIMATE = Path("skills/estimate/SKILL.md")
+SKILL_ENTRYPOINTS = (ORCHESTRATE, SWARM, DOCSLIM, ESTIMATE)
+SKILL_POLICIES = {entry: entry.parent / "agents/openai.yaml" for entry in (ORCHESTRATE, SWARM, ESTIMATE)}
 ROLE_CHECKS = {
     "analyst": ("原因", "判断材料", "未確認"),
     "validator": ("原依頼", "受け入れ条件", "未確認"),
@@ -52,6 +53,7 @@ USAGE_SCRIPT = Path("harness/usage.py")
 POLICY_SCRIPT = Path("harness/policy.py")
 ORCHESTRATION_SCRIPT = Path("harness/orchestration.py")
 BUDGET_SCRIPT = Path("harness/budget.py")
+ESTIMATE_SCRIPT = Path("harness/estimate.py")
 PERMISSIONS_SCRIPT = Path("harness/permissions.py")
 ORCHESTRATION_REQUIRED_STATE = {
     "active": True,
@@ -64,7 +66,7 @@ ORCHESTRATION_REQUIRED_STATE = {
 }
 PACKAGE_FILES = {
     MANIFEST, *SKILL_POLICIES.values(), MODELS, POLICY, USAGE_SCRIPT, POLICY_SCRIPT,
-    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, PERMISSIONS_SCRIPT, *SKILL_DOCUMENTS,
+    ORCHESTRATION_SCRIPT, BUDGET_SCRIPT, ESTIMATE_SCRIPT, PERMISSIONS_SCRIPT, *SKILL_DOCUMENTS,
 }
 TIERS = {
     "T1": "high", "T2": "medium", "T3": "high", "T4": "medium", "T5": "high",
@@ -93,6 +95,13 @@ def policy_paragraphs(instructions):
 def orchestration_request(script, phase, payload, *, cwd, env):
     return subprocess.run(
         [sys.executable, "-I", str(script), phase], input=payload, cwd=cwd, env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+
+
+def estimate_request(script, payload, *, cwd, env):
+    return subprocess.run(
+        [sys.executable, "-I", str(script)], input=json.dumps(payload), cwd=cwd, env=env,
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
 
@@ -470,7 +479,7 @@ class PluginPackage(unittest.TestCase):
     def test_skill_metadata_and_local_links(self):
         package = ROOT / PLUGIN
         skill = read_package_text(ORCHESTRATE)
-        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT, ORCHESTRATION_SCRIPT):
+        for document in (*REFERENCE_FILES, *ROLE_FILES.values(), USAGE_SCRIPT, ORCHESTRATION_SCRIPT, ESTIMATE):
             with self.subTest(document=document):
                 self.assertIn(f"]({os.path.relpath(document, ORCHESTRATE.parent)})", skill)
         for relative in sorted(SKILL_DOCUMENTS):
@@ -489,7 +498,7 @@ class PluginPackage(unittest.TestCase):
                 self.assertTrue(destination.is_relative_to(package), (path, link))
                 self.assertTrue(destination.is_file(), (path, link))
 
-    def test_orchestration_entrypoints_disable_implicit_invocation(self):
+    def test_workflow_skills_disable_implicit_invocation(self):
         for entry, policy in SKILL_POLICIES.items():
             with self.subTest(entry=entry):
                 self.assertRegex(read_package_text(policy), r"(?m)^policy:\n  allow_implicit_invocation: false$")
@@ -1797,6 +1806,124 @@ class DelegationBudget(unittest.TestCase):
         self.assert_budget([{"type": "start", "id": "unknown"}], reason="invalid_history")
 
 
+class StrategyEstimate(unittest.TestCase):
+    @staticmethod
+    def candidate(strategy, reason, *, execution=1, context=0, coordination=0, rework=0, waiting=0):
+        return {
+            "id": strategy, "strategy": strategy, "reason": reason, "confidence": "high",
+            "cost": {
+                "execution": execution, "context": context, "coordination": coordination,
+                "rework": rework, "waiting": waiting,
+            },
+            "checks": dict.fromkeys(
+                ("approval", "permissions", "quality", "verification", "review", "budget"), True,
+            ),
+        }
+
+    @classmethod
+    def local_request(cls):
+        return {
+            "phase": "initial",
+            "factors": dict.fromkeys(
+                ("complexity", "risk", "uncertainty", "scope", "parallelism", "context", "coordination", "rework"),
+                "low",
+            ),
+            "candidates": [
+                cls.candidate("direct", "Correct one boundary condition and arrange independent review."),
+                cls.candidate("swarm", "Splitting the change adds a handoff.", context=1, coordination=1),
+            ],
+        }
+
+    def run_estimate(self, payload):
+        with tempfile.TemporaryDirectory(prefix="agentrc-estimate-") as directory:
+            return estimate_request(ROOT / PLUGIN / ESTIMATE_SCRIPT, payload, cwd=directory, env={})
+
+    def assert_estimate(self, payload, selected):
+        result = self.run_estimate(payload)
+        self.assertEqual(result.returncode, 0 if selected else 1, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["selected"], selected)
+        self.assertEqual(report["phase"], payload["phase"])
+        self.assertEqual(report["factors"], payload["factors"])
+        self.assertTrue(report["selection_reason"])
+        return report
+
+    def test_local_work_keeps_direct_and_parallel_work_prefers_swarm(self):
+        local = self.local_request()
+        parallel = {
+            "phase": "additional",
+            "factors": local["factors"] | {"scope": "high", "parallelism": "high", "coordination": "medium"},
+            "candidates": [
+                self.candidate("direct", "Implement both independent parts in sequence.", execution=3, waiting=2),
+                self.candidate("swarm", "Split at the fixed interface and keep independent review.", coordination=1),
+            ],
+        }
+        for payload, selected, costs in ((local, "direct", [1, 3]), (parallel, "swarm", [5, 2])):
+            with self.subTest(phase=payload["phase"]):
+                report = self.assert_estimate(payload, selected)
+                self.assertEqual(report["selection_reason"], "lowest_relative_cost")
+                self.assertEqual([candidate["relative_cost"] for candidate in report["candidates"]], costs)
+                for original, record in zip(payload["candidates"], report["candidates"], strict=True):
+                    for field in ("strategy", "reason", "confidence"):
+                        self.assertEqual(record[field], original[field])
+                self.assertEqual(report["usage"]["status"], "not_provided")
+                self.assertIsNone(report["usage"]["totals"])
+
+    def test_redelegation_serializes_work_and_stops_if_review_remains_unavailable(self):
+        request = self.local_request()
+        request["phase"] = "redelegation"
+        direct, swarm = request["candidates"]
+        direct["cost"]["waiting"] = 3
+        swarm["checks"]["budget"] = False
+        report = self.assert_estimate(request, "direct")
+        self.assertEqual(report["candidates"][1]["excluded_by"], ["budget"])
+        self.assertIsNone(report["candidates"][1]["relative_cost"])
+        self.assertIs(report["candidates"][0]["checks"]["review"], True)
+
+        direct["checks"]["review"] = False
+        stopped = self.assert_estimate(request, None)
+        self.assertEqual(stopped["candidates"][0]["excluded_by"], ["review"])
+        self.assertEqual(stopped["selection_reason"], "no_eligible_candidates")
+
+    def test_lower_cost_does_not_override_prerequisites(self):
+        for check in ("approval", "permissions", "quality", "verification"):
+            with self.subTest(check=check):
+                request = self.local_request()
+                request["candidates"][0]["checks"][check] = False
+                report = self.assert_estimate(request, "swarm")
+                self.assertEqual(report["candidates"][0]["excluded_by"], [check])
+                self.assertIsNone(report["candidates"][0]["relative_cost"])
+
+    def test_equal_cost_uses_confidence_then_parent_order(self):
+        request = self.local_request()
+        direct, swarm = request["candidates"]
+        swarm["cost"] = direct["cost"].copy()
+        direct["confidence"] = "low"
+        report = self.assert_estimate(request, "swarm")
+        self.assertEqual(report["selection_reason"], "higher_confidence_at_equal_cost")
+
+        direct["confidence"] = "high"
+        report = self.assert_estimate(request, "direct")
+        self.assertEqual(report["selection_reason"], "parent_order_at_equal_cost_and_confidence")
+
+    def test_incomplete_or_invalid_evidence_cannot_choose_a_strategy(self):
+        missing_factor = self.local_request()
+        del missing_factor["factors"]["rework"]
+        missing_review = self.local_request()
+        del missing_review["candidates"][0]["checks"]["review"]
+        invalid_cost = self.local_request()
+        invalid_cost["candidates"][0]["cost"]["waiting"] = -1
+        for label, request in (
+            ("missing factor", missing_factor), ("missing review", missing_review), ("invalid cost", invalid_cost),
+        ):
+            with self.subTest(label=label):
+                result = self.run_estimate(request)
+                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+                self.assertEqual(result.stdout, "")
+                self.assertIn("invalid_estimate_input", result.stderr)
+
+
 class DelegationUsage(unittest.TestCase):
     earlier = "2026-12-30T12:00:00Z"
     latest = "2026-12-30T12:02:00Z"
@@ -1932,6 +2059,40 @@ class DelegationUsage(unittest.TestCase):
         report = self.report("/root/tester", "--since", self.earlier)
         self.assertEqual([row["total"] for row in report["rows"]], [58, 17])
         self.assertEqual(report["totals"]["total"], 75)
+
+    def test_estimate_keeps_measured_zero_partial_usage_and_missing_usage_distinct(self):
+        self.write_rollout("/root/tester", (15, 5, 2), None, resumed=True)
+        partial = self.report("/root/tester")
+        self.assertIsNone(partial["totals"])
+
+        self.write_rollout("/root", (20, 5, 3), (20, 5, 3))
+        measured = self.report()
+        self.assertEqual(measured["totals"], {"uncached": 0, "cached": 0, "output": 0, "total": 0})
+        self.assertIsNone(measured["rows"][0]["error"])
+
+        self.write_rollout("/root", (20, 5, 3), None)
+        missing = self.report()
+        self.assertIsNone(missing["totals"])
+        self.assertIsNone(missing["rows"][0]["total"])
+        self.assertTrue(missing["rows"][0]["error"])
+        for input_usage, status, counts, totals, subtotal in (
+            (measured, "measured", (1, 0), measured["totals"], None),
+            (partial, "partial", (1, 1), None, {"uncached": 15, "cached": 15, "output": 5, "total": 35}),
+            (missing, "unavailable", (0, 1), None, None),
+        ):
+            with self.subTest(status=status):
+                result = estimate_request(
+                    ROOT / PLUGIN / ESTIMATE_SCRIPT, StrategyEstimate.local_request() | {"usage": input_usage},
+                    cwd=self.fixtures, env={},
+                )
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                decision = json.loads(result.stdout)
+                self.assertEqual(decision["selected"], "direct")
+                self.assertEqual(decision["usage"], {
+                    "status": status, "since": input_usage["since"],
+                    "measured_rows": counts[0], "missing_rows": counts[1],
+                    "totals": totals, "measured_subtotal": subtotal,
+                })
 
     def test_reports_uncertainty_for_invalid_counters_ambiguous_children_and_escaping_links(self):
         self.write_rollout("/root/tester", (15, 5, 2), (35, 40, 6))
@@ -2233,6 +2394,22 @@ class PluginCLI(unittest.TestCase):
         self.assertIs(report["allowed"], True)
         entry, = report["active"]
         self.assertEqual((entry["id"], entry["status"]), ("review", "reserved"))
+
+    def test_installed_estimate_uses_the_bundled_entrypoint(self):
+        installed = self.register_and_install()
+        instructions = (installed / ESTIMATE).read_text(encoding="utf-8")
+        command = re.search(r'python3 -I "(\$plugin_dir/[^"\n]*estimate\.py)"', instructions)
+        self.assertIsNotNone(command)
+        script = Path(command[1].replace("$plugin_dir", str(installed), 1))
+        self.assertEqual(script.resolve(), installed / ESTIMATE_SCRIPT)
+        shadow = self.work / ESTIMATE_SCRIPT
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text("raise SystemExit('wrong estimate.py')\n", encoding="utf-8")
+        result = estimate_request(
+            script, StrategyEstimate.local_request(), cwd=self.work, env=self.env,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(json.loads(result.stdout)["selected"], "direct")
 
     def test_installed_permissions_uses_the_bundled_entrypoint(self):
         installed = self.register_and_install()
